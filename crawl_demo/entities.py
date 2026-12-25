@@ -14,14 +14,16 @@ import argparse
 import asyncio
 import json
 import re
+import sys
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
 
-from crawl_demo.chain import _llm, load_catalog
+from crawl_demo.chain import LEGACY_TOPICS, _llm, check_topic, load_catalog
 
 OUT_DIR = Path('outputs/entities')
 BATCH = 30
@@ -29,7 +31,8 @@ CONCURRENCY = 4
 MAX_PER_EVENT = 6
 TYPES = ['人物', '机构', '政策文件', '产品技术']
 
-# 同一实体的不同叫法（人工确认过的固定别名）；没列出的只在「人物」里做保守的简称归并。
+# 旧专题人工确认的固定别名；新专题只使用调用方提供的显式别名。
+AliasGroups = Sequence[tuple[str, str, Sequence[str]]]
 ALIAS_GROUPS: list[tuple[str, str, list[str]]] = [
     ('人物', '霍华德·卢特尼克', ['卢特尼克']),
     ('人物', '科莱特·克雷斯', ['克雷斯']),
@@ -48,9 +51,9 @@ PROMPT = (
     '你是实体抽取器。专题：{description}\n'
     '下面每行是一个事件：编号|日期|报道量|事件名|一句原文。\n'
     '请列出这个事件里**明确出现**的实体，每个实体给：\n'
-    'name（规范中文全称；人物用最常用的名字；机构写全称，如「美国商务部工业与安全局」）\n'
+    'name（规范中文全称；人物用最常用的名字；机构写全称）\n'
     'type（只能是 人物 / 机构 / 政策文件 / 产品技术 之一）\n'
-    'role（这个实体在事件里扮演什么角色，不超过 12 字，如「被调查」「发布政策」「表态支持」「被制裁」）\n'
+    'role（这个实体在事件里扮演什么角色，不超过 12 字）\n'
     f'每个事件最多 {MAX_PER_EVENT} 个实体；不确定就不列，不要凭常识补。\n'
     '只输出 JSON：{{"items":[{{"i":0,"entities":[{{"name":"...","type":"人物","role":"..."}}]}}]}}'
 )
@@ -93,15 +96,15 @@ async def extract(events: list[dict[str, Any]], description: str, *, batch: int 
 
     chunks = [events[i:i + batch] for i in range(0, len(events), batch)]
     results = await asyncio.gather(*(run(c) for c in chunks), return_exceptions=True)
-    for c, res in zip(chunks, results):
+    for i, res in enumerate(results):
         if isinstance(res, Exception):
-            print(f'[entities] batch failed: {type(res).__name__}: {res}')
+            print(f'[entities] batch {i} failed', file=sys.stderr)
     return dict(out)
 
 
-def _alias_map(entries: list[tuple[str, str]]) -> dict[tuple[str, str], str]:
+def _alias_map(entries: list[tuple[str, str]], alias_groups: AliasGroups = ()) -> dict[tuple[str, str], str]:
     """把同类型、同实体的名字归到一个规范名；返回 (type, 规范化名) -> 规范显示名。"""
-    keys = list({(typ, _norm(name)) for typ, name in entries if name and typ})
+    keys = sorted({(typ, _norm(name)) for typ, name in entries if name and typ})
     display = {(typ, _norm(name)): name for typ, name in entries if name and typ}
     parent = {k: k for k in keys}
 
@@ -117,8 +120,10 @@ def _alias_map(entries: list[tuple[str, str]]) -> dict[tuple[str, str], str]:
             parent[rb] = ra
 
     # 显式别名组：取规范名作为组名
-    for typ, canonical, aliases in ALIAS_GROUPS:
+    for typ, canonical, aliases in alias_groups:
         base = (typ, _norm(canonical))
+        # 可能只抽到简称，规范名并不在原始条目里。
+        parent.setdefault(base, base)
         for alias in [canonical, *aliases]:
             k = (typ, _norm(alias))
             if k in parent:
@@ -141,7 +146,7 @@ def _alias_map(entries: list[tuple[str, str]]) -> dict[tuple[str, str], str]:
     groups: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
     for k in keys:
         groups[find(k)].append(k)
-    explicit = {(typ, _norm(alias)): canonical for typ, canonical, aliases in ALIAS_GROUPS
+    explicit = {(typ, _norm(alias)): canonical for typ, canonical, aliases in alias_groups
                 for alias in [canonical, *aliases]}
     out: dict[tuple[str, str], str] = {}
     for members in groups.values():
@@ -155,10 +160,11 @@ def _alias_map(entries: list[tuple[str, str]]) -> dict[tuple[str, str], str]:
     return out
 
 
-def merge(events: list[dict[str, Any]], event_entity: dict[str, list[dict[str, str]]]) -> list[dict[str, Any]]:
+def merge(events: list[dict[str, Any]], event_entity: dict[str, list[dict[str, str]]], *,
+          alias_groups: AliasGroups = ()) -> list[dict[str, Any]]:
     """同一实体跨事件合并：先按别名表归到规范名，再按（类型 + 规范名）归一。"""
     entries = [(ent['type'], ent['name']) for evs in event_entity.values() for ent in evs]
-    amap = _alias_map(entries)
+    amap = _alias_map(entries, alias_groups)
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     for e in events:
         for ent in event_entity.get(e['id'], []):
@@ -179,8 +185,11 @@ def merge(events: list[dict[str, Any]], event_entity: dict[str, list[dict[str, s
     return out
 
 
-def remap(result: dict[str, Any]) -> dict[str, Any]:
+def remap(result: dict[str, Any], *, alias_groups: AliasGroups | None = None) -> dict[str, Any]:
     """不重跑抽取，只用现有 event_entity 按新的别名规则重算实体表和 id。"""
+    if alias_groups is None:
+        # 旧版离线 remap 没有记录别名配置。新产物显式记录配置，包括空列表。
+        alias_groups = result.get('alias_groups', ALIAS_GROUPS)
     old = {x['id']: x for x in result.get('entities', [])}
     raw: dict[str, list[dict[str, str]]] = {}
     for eid, items in result.get('event_entity', {}).items():
@@ -193,10 +202,9 @@ def remap(result: dict[str, Any]) -> dict[str, Any]:
                 rows.append({'name': name, 'type': typ, 'role': it.get('role', '')})
         raw[eid] = rows
     entries = [(ent['type'], ent['name']) for rows in raw.values() for ent in rows]
-    entries += [(x['type'], x['name']) for x in result.get('entities', [])]
-    amap = _alias_map(entries)
+    amap = _alias_map(entries, alias_groups)
     events = [{'id': eid} for eid in raw]
-    entities = merge(events, raw)
+    entities = merge(events, raw, alias_groups=alias_groups)
     by_key = {(x['type'], _norm(x['name'])): x['id'] for x in entities}
     event_entity = {}
     for eid, rows in raw.items():
@@ -208,45 +216,34 @@ def remap(result: dict[str, Any]) -> dict[str, Any]:
             if key in seen:
                 continue
             seen.add(key)
-            out.append({'id': by_key.get(key, ''), 'name': canonical, 'type': ent['type'],
+            out.append({'id': by_key[key], 'name': canonical, 'type': ent['type'],
                         'role': ent.get('role', '')})
         event_entity[eid] = out
     result = dict(result)
+    result['alias_groups'] = list(alias_groups)
     result['entities'] = entities
     result['event_entity'] = event_entity
     return result
 
 
-async def build(topic: str, description: str, limit: int, quotes: dict[str, str]) -> dict[str, Any]:
-    catalog = load_catalog(topic)
-    events = sorted(catalog['events'], key=lambda e: -e['doc_count'])[:limit]
-    for e in events:
-        e['quote'] = quotes.get(e['id'], '')
+async def build(topic: str, description: str, limit: int, quotes: dict[str, str], *,
+                catalog: dict[str, Any] | None = None,
+                alias_groups: AliasGroups | None = None) -> dict[str, Any]:
+    if catalog is None:
+        catalog = load_catalog(topic)
+    check_topic(topic, catalog)
+    if alias_groups is None:
+        alias_groups = ALIAS_GROUPS if topic in LEGACY_TOPICS else ()
+    events = [{**e, 'quote': quotes.get(e['id'], '')}
+              for e in sorted(catalog['events'], key=lambda e: -e['doc_count'])[:limit]]
     event_entity = await extract(events, description)
-    entries = [(x['type'], x['name']) for rows in event_entity.values() for x in rows]
-    amap = _alias_map(entries)
-    entities = merge(events, event_entity)
-    by_key = {(x['type'], _norm(x['name'])): x['id'] for x in entities}
-    canonical_rows = {}
-    for e in events:
-        seen, rows = set(), []
-        for x in event_entity.get(e['id'], []):
-            canonical = amap[(x['type'], _norm(x['name']))]
-            key = (x['type'], _norm(canonical))
-            if key in seen:
-                continue
-            seen.add(key)
-            rows.append({'id': by_key.get(key, ''), 'name': canonical, 'type': x['type'],
-                         'role': x.get('role', '')})
-        canonical_rows[e['id']] = rows
-    return {
+    return remap({
         'topic': topic,
         'generated_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         'event_count': len(events),
-        'entities': entities,
-        'event_entity': canonical_rows,
+        'event_entity': {e['id']: event_entity.get(e['id'], []) for e in events},
         'unparsed_events': [e['id'] for e in events if not event_entity.get(e['id'])],
-    }
+    }, alias_groups=alias_groups)
 
 
 def main() -> None:

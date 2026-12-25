@@ -21,10 +21,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import re
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Iterable
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
@@ -61,7 +64,8 @@ _SENT_SPLIT = re.compile(r'(?<=[。！？!?])\s*|(?<=\.)\s+|\n+')
 _CJK = re.compile(r'[^一-鿿]')
 _LATIN = re.compile(r'[a-z0-9]{3,}')
 
-# 太泛、不能用来区分事件的词（几乎每篇都有）
+# 仅旧专题默认排除这些词；调用方传空列表可明确关闭。
+LEGACY_TOPICS = frozenset({'jensen_rumor_geopolitics', 'jensen_benchmark'})
 GENERIC_TERMS = ['黄仁勋', '英伟达', '辉达', '黄乐', 'nvidia', 'jensen', 'huang', 'nvda', 'ceo', '英伟']
 
 CAUSAL_TRIGGERS = [
@@ -95,7 +99,37 @@ RELATION_PROMPT = (
 # LLM 调用
 # ---------------------------------------------------------------------------
 
+_in_llm_request = ContextVar('in_llm_request', default=False)
+
+
 async def _llm_json(system: str, user: str, timeout: float | None = None) -> dict[str, Any]:
+    """共享请求边界：保留计量，不向调用方或 HTTP 日志暴露请求信息。"""
+    token = _in_llm_request.set(True)
+    # HTTPX 的 INFO 含完整地址，httpcore 的 DEBUG 含连接和代理详情。
+    loggers = [logging.getLogger(name) for name in (
+        'httpx', 'httpcore.connection', 'httpcore.http11', 'httpcore.http2',
+        'httpcore.proxy', 'httpcore.http_proxy', 'httpcore.socks_proxy',
+    )]
+
+    def outside_request(record: logging.LogRecord) -> bool:
+        return not _in_llm_request.get()
+
+    for logger in loggers:
+        logger.addFilter(outside_request)
+    try:
+        result = await _request_llm(system, user, timeout)
+        if not isinstance(result, dict):
+            raise ValueError
+        return result
+    except Exception:
+        raise RuntimeError('LLM 请求失败或响应无效') from None
+    finally:
+        for logger in loggers:
+            logger.removeFilter(outside_request)
+        _in_llm_request.reset(token)
+
+
+async def _request_llm(system: str, user: str, timeout: float | None) -> dict[str, Any]:
     key = os.getenv('LLM_API_KEY')
     model = os.getenv('LLM_MODEL')
     base = os.getenv('LLM_BASE_URL', 'https://api.openai.com/v1').rstrip('/')
@@ -147,10 +181,10 @@ async def _llm(system: str, user: str, tries: int = 5, timeout: float = 120) -> 
     for attempt in range(tries):
         try:
             return await _llm_json(system, user, timeout=timeout)
-        except Exception as exc:  # noqa: BLE001 - retry transient gateway errors
+        except Exception:  # retry transient gateway errors
             if attempt == tries - 1:
-                raise
-            print(f'[chain] LLM retry {attempt + 1}/{tries - 1}: {type(exc).__name__}: {exc}', file=sys.stderr)
+                raise RuntimeError('LLM 调用失败，重试已耗尽') from None
+            print(f'[chain] LLM retry {attempt + 1}/{tries - 1}', file=sys.stderr)
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60.0)
     raise AssertionError
@@ -285,6 +319,12 @@ def load_catalog(topic: str) -> dict[str, Any]:
     return json.loads(path.read_text(encoding='utf-8'))
 
 
+def check_topic(topic: str, *artifacts: dict[str, Any] | None) -> None:
+    """旧产物可缺 topic；显式标为其他专题的产物不能按相同事件编号混用。"""
+    if any(a is not None and a.get('topic', topic) != topic for a in artifacts):
+        raise ValueError('分析产物与当前专题不一致')
+
+
 def select_events(catalog: dict[str, Any], limit: int) -> list[dict[str, Any]]:
     """头部事件（按提到它的文档数降序）。"""
     return sorted(catalog['events'], key=lambda e: -e['doc_count'])[:limit]
@@ -296,17 +336,12 @@ def _terms(text: str) -> set[str]:
     return {cjk[i:i + 2] for i in range(len(cjk) - 1)} | set(_LATIN.findall(low))
 
 
-_GENERIC: set[str] = set()
-for _g in GENERIC_TERMS:
-    _GENERIC |= _terms(_g)
-
-
-def event_terms(event: dict[str, Any]) -> set[str]:
-    """区分度用的词：事件名和它的各种说法里的 2-gram / 英文词，去掉「黄仁勋」「英伟达」这类泛词。"""
+def event_terms(event: dict[str, Any], ignored: frozenset[str] = frozenset()) -> set[str]:
+    """事件名和别名里的 2-gram / 英文词，去掉本次专题的泛词。"""
     terms: set[str] = set()
     for text in [event['label'], *event.get('aliases', [])]:
         terms |= _terms(text)
-    return terms - _GENERIC
+    return terms - ignored
 
 
 def _hits(sentence_terms: set[str], terms: set[str]) -> int:
@@ -318,8 +353,8 @@ def _mentions(sentence_terms: set[str], terms: set[str]) -> bool:
     return bool(sentence_terms & terms)
 
 
-def label_terms(event: dict[str, Any]) -> set[str]:
-    return _terms(event['label']) - _GENERIC
+def label_terms(event: dict[str, Any], ignored: frozenset[str] = frozenset()) -> set[str]:
+    return _terms(event['label']) - ignored
 
 
 _KIND_RANK = {'news': 0, 'post': 1, 'comment': 2}
@@ -329,10 +364,11 @@ def _rank_refs(refs: set[str] | list[str], limit: int) -> list[str]:
     return sorted(refs, key=lambda r: (_KIND_RANK.get(r.split(':', 1)[0], 9), r))[:limit]
 
 
-def build_nodes(events: list[dict[str, Any]], docs_by_ref: dict[str, dict[str, Any]]) -> list[TransmissionNode]:
+def build_nodes(events: list[dict[str, Any]], docs_by_ref: dict[str, dict[str, Any]], *,
+                ignored: frozenset[str] = frozenset()) -> list[TransmissionNode]:
     nodes: list[TransmissionNode] = []
     for ev in events:
-        terms = event_terms(ev)
+        terms = event_terms(ev, ignored)
         quotes: list[EvidenceQuote] = []
         for ref in _rank_refs(ev['docs'], PAIR_MAX_DOCS):
             doc = docs_by_ref.get(ref)
@@ -378,18 +414,19 @@ def _days_apart(a: str, b: str) -> int | None:
     return abs((da - db).days)
 
 
-def _label_sim(a: dict[str, Any], b: dict[str, Any]) -> float:
+def _label_sim(a: dict[str, Any], b: dict[str, Any], ignored: frozenset[str] = frozenset()) -> float:
     """只用规范事件名（不用各种说法）算相似度：说法太多会把 Jaccard 稀释掉。"""
-    ta, tb = label_terms(a), label_terms(b)
+    ta, tb = label_terms(a, ignored), label_terms(b, ignored)
     return len(ta & tb) / max(len(ta | tb), 1)
 
 
-def duplicate_candidates(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def duplicate_candidates(events: list[dict[str, Any]], *,
+                         ignored: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
     """疑似同一事件（事件表没归并干净）：边照建，但打上标记并单独列出，待人工确认。"""
     out: list[dict[str, Any]] = []
     for i, j in combinations(range(len(events)), 2):
         a, b = events[i], events[j]
-        sim = _label_sim(a, b)
+        sim = _label_sim(a, b, ignored)
         days = _days_apart(_event_day(a), _event_day(b))
         if sim >= DUPLICATE_SIM and days is not None and days <= DUPLICATE_DAYS:
             out.append({'a': a['id'], 'b': b['id'], 'label_a': a['label'], 'label_b': b['label'],
@@ -398,7 +435,7 @@ def duplicate_candidates(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def candidate_pairs(events: list[dict[str, Any]], docs_by_ref: dict[str, dict[str, Any]],
-                    max_docs: int = PAIR_MAX_DOCS) -> list[dict[str, Any]]:
+                    max_docs: int = PAIR_MAX_DOCS, *, ignored: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
     """事件表说「同一篇文档提到两个事件」的对；佐证句逐字取自语料。"""
     doc_sets = [set(e['docs']) for e in events]
     pairs: list[dict[str, Any]] = []
@@ -407,7 +444,7 @@ def candidate_pairs(events: list[dict[str, Any]], docs_by_ref: dict[str, dict[st
         if not shared:
             continue
         a, b = events[i], events[j]
-        ta, tb = event_terms(a), event_terms(b)
+        ta, tb = event_terms(a, ignored), event_terms(b, ignored)
         same_candidates: list[tuple[int, str, str]] = []
         best_a: tuple[int, str, str] | None = None
         best_b: tuple[int, str, str] | None = None
@@ -427,7 +464,7 @@ def candidate_pairs(events: list[dict[str, Any]], docs_by_ref: dict[str, dict[st
                     best_a = (ha, s[:500], ref)
                 if hb and (best_b is None or hb > best_b[0]):
                     best_b = (hb, s[:500], ref)
-        sim = _label_sim(a, b)
+        sim = _label_sim(a, b, ignored)
         days = _days_apart(_event_day(a), _event_day(b))
         pair_is_duplicate = sim >= DUPLICATE_SIM and days is not None and days <= DUPLICATE_DAYS
         quotes: list[EvidenceQuote] = []
@@ -460,7 +497,7 @@ def _first_pos(low: str, terms: set[str]) -> int | None:
     return min(positions) if positions else None
 
 
-def rule_relation(pair: dict[str, Any]) -> dict[str, Any] | None:
+def rule_relation(pair: dict[str, Any], *, ignored: frozenset[str] = frozenset()) -> dict[str, Any] | None:
     """规则能判的就判，判不了返回 None 交给 LLM。方向判不出时不给方向。"""
     text = ' '.join(q.text for q in pair['quotes'])
     low = text.lower()
@@ -474,21 +511,19 @@ def rule_relation(pair: dict[str, Any]) -> dict[str, Any] | None:
     trigger = next((t for t in CAUSAL_TRIGGERS if t in low), None) if pair['same_sentence'] else None
     if trigger:
         pos_t = low.find(trigger)
-        pos_a = _first_pos(low, event_terms(a))
-        pos_b = _first_pos(low, event_terms(b))
+        pos_a = _first_pos(low, event_terms(a, ignored))
+        pos_b = _first_pos(low, event_terms(b, ignored))
         direction = None
         if None not in (pos_a, pos_b, pos_t):
             if pos_a < pos_t < pos_b:
                 direction = 'A->B'
             elif pos_b < pos_t < pos_a:
                 direction = 'B->A'
-        if direction is None and pair['day_a'] and pair['day_b'] and pair['day_a'] != pair['day_b']:
-            direction = 'A->B' if pair['day_a'] < pair['day_b'] else 'B->A'
         return {'relation': 'causes', 'direction': direction, 'trigger': trigger,
                 'basis': f'因果/回应触发词「{trigger}」+ 共现句'
                          + ('（方向按句中先后）' if direction else '（方向判不出）')}
 
-    sim = _label_sim(a, b)
+    sim = _label_sim(a, b, ignored)
     if pair['same_sentence'] and sim >= ADVANCE_SIM and pair['day_a'] and pair['day_b'] \
             and pair['day_a'] != pair['day_b']:
         direction = 'A->B' if pair['day_a'] < pair['day_b'] else 'B->A'
@@ -549,10 +584,14 @@ async def llm_relations(pairs: list[dict[str, Any]], description: str, *,
         async with sem:
             raw = await _llm(system, _pair_lines(chunk))
         for item in raw.get('relations') or []:
+            if not isinstance(item, dict):
+                continue
             idx = str(item.get('i', '')).strip()
             if not idx.isdigit() or int(idx) >= len(chunk):
                 continue
             raw_rel = str(item.get('relation') or '').strip()
+            if raw_rel not in _RELATION_CODES:
+                continue
             direction = str(item.get('direction') or '').strip()
             quote = str(item.get('quote') or '')
             verified = _verify_quote(quote, chunk[int(idx)], docs_by_ref or {}) if quote else None
@@ -567,7 +606,7 @@ async def llm_relations(pairs: list[dict[str, Any]], description: str, *,
     results = await asyncio.gather(*(run(s, c) for s, c in jobs), return_exceptions=True)
     for (s, _), res in zip(jobs, results):
         if isinstance(res, Exception):
-            print(f'[chain] relation batch {s} failed: {type(res).__name__}: {res}', file=sys.stderr)
+            print(f'[chain] relation batch {s} failed', file=sys.stderr)
     return out
 
 
@@ -576,11 +615,14 @@ async def llm_relations(pairs: list[dict[str, Any]], description: str, *,
 # ---------------------------------------------------------------------------
 
 def merge_edges(pairs: list[dict[str, Any]], rules: list[dict[str, Any] | None],
-                llm: dict[int, dict[str, Any]], *, concurrent_cap: int) -> list[TransmissionEdge]:
+                llm: dict[int, dict[str, Any]], *, concurrent_cap: int,
+                require_llm: bool = False) -> list[TransmissionEdge]:
     """规则 + LLM -> 边。并发边按共现文档数排序，每个节点最多留 `concurrent_cap` 条。"""
     candidates: list[dict[str, Any]] = []
     for n, (pair, rule) in enumerate(zip(pairs, rules)):
         judge = llm.get(n)
+        if require_llm and not judge:
+            continue
         if judge and judge['relation'] == 'none':
             continue
         r_rel = rule['relation'] if rule else None
@@ -591,7 +633,7 @@ def merge_edges(pairs: list[dict[str, Any]], rules: list[dict[str, Any] | None],
         rule_positive = bool(rule) and r_rel != 'concurrent'  # 规则的「并发」只是没信号时的兜底
         direction = None
         if relation in ('causes', 'advances'):
-            direction = (judge or {}).get('direction') or (rule or {}).get('direction')
+            direction = (judge or rule or {}).get('direction')
         conflict = bool(rule_positive and judge and (r_rel != l_rel
                                                       or (rule.get('direction') or None) != (judge.get('direction') or None)))
         if conflict:
@@ -692,22 +734,33 @@ def _timeline(nodes: list[TransmissionNode], edges: list[TransmissionEdge]) -> l
 async def build_chain(store: CorpusStore, topic: str, *, limit: int = 136, concurrent_cap: int = 6,
                       use_llm: bool = True, catalog: dict[str, Any] | None = None,
                       description: str | None = None, start: str | None = None,
-                      end: str | None = None, dump_pairs: bool = True) -> TransmissionChain:
+                      end: str | None = None, dump_pairs: bool = True,
+                      generic_terms: Iterable[str] | None = None) -> TransmissionChain:
     """事件表前 `limit` 个事件当节点，规则 + LLM 判关系。"""
-    catalog = catalog or load_catalog(topic)
+    if catalog is None:
+        catalog = load_catalog(topic)
+    check_topic(topic, catalog)
+    if generic_terms is None:
+        generic_terms = GENERIC_TERMS if topic in LEGACY_TOPICS else ()
+    if isinstance(generic_terms, str):
+        generic_terms = [generic_terms]
+    ignored = frozenset(token for word in generic_terms for token in _terms(word))
     events = select_events(catalog, limit)
     docs_by_ref = {d['ref']: d for d in _load_docs(store, topic, start=start, end=end)}
-    nodes = build_nodes(events, docs_by_ref)
-    pairs = candidate_pairs(events, docs_by_ref)
-    rules = [rule_relation(p) for p in pairs]
+    nodes = build_nodes(events, docs_by_ref, ignored=ignored)
+    pairs = candidate_pairs(events, docs_by_ref, ignored=ignored)
+    rules = [rule_relation(p, ignored=ignored) for p in pairs]
     llm: dict[int, dict[str, Any]] = {}
     if use_llm and pairs:
         from crawl_demo.ingest import PRESETS
         desc = description or next((p.get('description') for p in PRESETS.values() if p['topic'] == topic), topic)
-        llm = await llm_relations(pairs, desc, docs_by_ref=docs_by_ref)
+        try:
+            llm = await llm_relations(pairs, desc, docs_by_ref=docs_by_ref)
+        except Exception:
+            raise RuntimeError('LLM 关系判定失败') from None
         if not llm:
-            raise RuntimeError('LLM 关系判定全部失败：不产出只有规则的边，重跑即可（候选对可复用）')
-    edges = merge_edges(pairs, rules, llm, concurrent_cap=concurrent_cap)
+            raise RuntimeError('LLM 关系判定全部失败：不产出只有规则的边')
+    edges = merge_edges(pairs, rules, llm, concurrent_cap=concurrent_cap, require_llm=use_llm)
     if dump_pairs:
         _dump_pairs(topic, pairs, rules, llm)
     return TransmissionChain(
@@ -721,7 +774,7 @@ async def build_chain(store: CorpusStore, topic: str, *, limit: int = 136, concu
             relation_counts=dict(Counter(e.relation for e in edges)),
             conflict_count=sum(e.conflict for e in edges),
         ),
-        duplicate_candidates=duplicate_candidates(events),
+        duplicate_candidates=duplicate_candidates(events, ignored=ignored),
     )
 
 

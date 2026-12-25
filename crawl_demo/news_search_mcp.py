@@ -18,15 +18,20 @@ import asyncio
 import email.utils
 import html
 import json
+import logging
 import os
 import re
 import time
 import xml.etree.ElementTree as ET
+from contextlib import AsyncExitStack
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+
+from crawl_demo.benchmark_io import BudgetSpent
 
 mcp = FastMCP('news-search-mcp')
 
@@ -83,12 +88,61 @@ def _url_key(url: str) -> str:
     return (url or '').split('#')[0].rstrip('/').lower()
 
 
-def _http_client() -> httpx.AsyncClient:
+_collecting = ContextVar('collecting_http', default=False)
+
+
+def _public_http_log(record: logging.LogRecord) -> bool:
+    # HTTPX logs URLs at INFO; HTTPCore traces include proxy hosts and headers.
+    return not _collecting.get()
+
+
+def _collection_client(**kwargs: Any) -> httpx.AsyncClient:
+    """Keep the ledger's actual client and redirect accounting, including for backfill."""
     from crawl_demo.benchmark_io import client
-    proxy = os.getenv('NEWS_HTTPS_PROXY') or os.getenv('HTTPS_PROXY') or None
+
+    # Logger filters don't propagate to descendants. Only suppress this task's
+    # HTTP diagnostics, leaving unrelated clients and logging levels unchanged.
+    for name in ('httpx', 'httpcore', 'httpcore.connection', 'httpcore.connection_pool',
+                 'httpcore.http11', 'httpcore.http2', 'httpcore.proxy', 'httpcore.socks',
+                 'httpcore.http_proxy', 'httpcore.socks_proxy'):
+        logging.getLogger(name).addFilter(_public_http_log)
+    token = _collecting.set(True)
+    try:
+        result = client(trust_env=False, **kwargs)
+    except Exception:
+        raise ValueError('Invalid collection client configuration') from None
+    finally:
+        _collecting.reset(token)
+
+    request = getattr(result, 'request', None)
+    if request is None:
+        return result
+
+    async def guarded_request(*args, **options):
+        token = _collecting.set(True)
+        try:
+            return await request(*args, **options)
+        except BudgetSpent:
+            raise
+        except httpx.RequestError as exc:
+            raise type(exc)('Collection request failed') from None
+        except Exception:
+            raise httpx.RequestError('Collection request failed') from None
+        finally:
+            _collecting.reset(token)
+
+    result.request = guarded_request
+    return result
+
+
+def _http_client(source: str | None = None) -> httpx.AsyncClient:
+    # News clients ignore the ambient HTTPS_PROXY (reserved for the social adapters such as
+    # Bluesky). A source can opt in with <SOURCE>_HTTPS_PROXY or NEWS_HTTPS_PROXY.
+    name = (source or '').upper()
+    proxy = os.getenv(f'{name}_HTTPS_PROXY') or os.getenv('NEWS_HTTPS_PROXY') or None
     verify = os.getenv('NEWS_VERIFY_TLS', '1') not in ('0', 'false', 'False')
-    return client(
-        timeout=15.0,
+    return _collection_client(
+        timeout=20.0,
         follow_redirects=True,
         headers=DEFAULT_HEADERS,
         proxy=proxy,
@@ -105,10 +159,23 @@ def _error(code: str, message: str, retryable: bool = False) -> dict[str, Any]:
     }
 
 
+async def _thepaper_request(make_request):
+    """Retry ThePaper 403/429 with backoff; budget still counts every attempt."""
+    delay = 2.0
+    for attempt in range(3):
+        response = await make_request()
+        if response.status_code not in (403, 429) or attempt == 2:
+            return response
+        await asyncio.sleep(delay)
+        delay *= 2
+    return response
+
+
 async def _fetch_thepaper_detail(client: httpx.AsyncClient, cont_id: str) -> str:
     url = f'https://www.thepaper.cn/newsDetail_forward_{cont_id}'
-    resp = await client.get(url)
-    resp.raise_for_status()
+    resp = await _thepaper_request(lambda: client.get(url))
+    if resp.status_code != 200:
+        return ''
     match = _NEXT_DATA_RE.search(resp.text)
     if not match:
         return ''
@@ -144,7 +211,7 @@ async def _search_thepaper(
         if page > 1:
             await asyncio.sleep(0.25)
         try:
-            resp = await client.post(
+            resp = await _thepaper_request(lambda: client.post(
                 'https://api.thepaper.cn/search/web/news',
                 json={
                     'word': query,
@@ -153,18 +220,23 @@ async def _search_thepaper(
                     'pageSize': 20,
                     'searchType': 1,
                 },
-            )
-            resp.raise_for_status()
+            ))
+            if resp.status_code != 200:
+                raise httpx.HTTPError('ThePaper search failed')
             body = resp.json()
-            raw_list = (body.get('data') or {}).get('list') or []
-        except (httpx.HTTPError, ValueError) as exc:
-            if page == 1:
-                return [], 0, f'thepaper({query}): {exc}'
+            raw_list = body['data']['list']
+            if (not isinstance(raw_list, list) or body.get('success') is False
+                    or any(not isinstance(row, dict) for row in raw_list)):
+                raise ValueError
+        except BudgetSpent:
             break
+        except Exception:
+            return items, candidates, 'UPSTREAM_ERROR' if page == 1 else 'PAGE_FAILED'
 
         if not raw_list:
             break
 
+        before = len(seen_ids)
         older_than_start = 0
         for row in raw_list:
             candidates += 1
@@ -174,11 +246,10 @@ async def _search_thepaper(
                 continue
             seen_ids.add(cont_id)
             pub_ms = row.get('pubTimeLong')
-            pub_dt = (
-                datetime.fromtimestamp(int(pub_ms) / 1000, tz=timezone.utc)
-                if pub_ms
-                else None
-            )
+            try:
+                pub_dt = datetime.fromtimestamp(int(pub_ms) / 1000, tz=timezone.utc) if pub_ms else None
+            except (ValueError, TypeError, OSError, OverflowError):
+                return items, candidates, 'PAGE_FAILED'
             if start is not None and pub_dt is not None and pub_dt < start:
                 older_than_start += 1
                 continue
@@ -196,7 +267,9 @@ async def _search_thepaper(
                     if full:
                         content = full
                         scope = 'full_text'
-                except (httpx.HTTPError, ValueError):
+                except Exception:
+                    # A failed detail request (including a spent detail budget)
+                    # does not invalidate the search hit or its snippet.
                     pass
             truncated = len(content) > 20000
             interaction_raw = row.get('interactionNum')
@@ -218,12 +291,16 @@ async def _search_thepaper(
             if len(items) >= limit:
                 break
 
+        if len(seen_ids) == before:
+            return items, candidates, 'REPEATED_PAGE'
+        if body['data'].get('hasNext') is False:
+            break
         # When sorted newest-first, stop paging once the whole page is older than `start`
         if order_type == 1 and start is not None and older_than_start >= len(raw_list):
             break
         page += 1
 
-    return items, candidates, None
+    return items, candidates, 'TRUNCATED' if len(items) >= limit else None
 
 
 async def _search_google_news(
@@ -256,10 +333,15 @@ async def _search_google_news(
     )
     try:
         resp = await client.get('https://news.google.com/rss/search', params=params)
-        resp.raise_for_status()
+        if resp.status_code != 200:
+            raise httpx.HTTPError('Google News search failed')
         root = ET.fromstring(resp.text)
-    except (httpx.HTTPError, ET.ParseError) as exc:
-        return [], 0, f'google_news({query}): {exc}'
+        if root.find('./channel') is None:
+            raise ValueError
+    except BudgetSpent:
+        return [], 0, None
+    except (httpx.HTTPError, ET.ParseError, ValueError):
+        return [], 0, 'UPSTREAM_ERROR'
 
     items: list[dict[str, Any]] = []
     candidates = 0
@@ -303,7 +385,8 @@ async def _search_google_news(
         })
         if len(items) >= limit:
             break
-    return items, candidates, None
+    # The RSS endpoint has no cursor and returns at most 100 candidates.
+    return items, candidates, 'TRUNCATED' if candidates >= 100 or len(items) >= limit else None
 
 
 def _guardian_query(query: str) -> str:
@@ -326,7 +409,7 @@ async def _search_guardian(
 
     key = os.getenv('GUARDIAN_API_KEY', '').strip()
     if not key:
-        return [], 0, 'guardian: set GUARDIAN_API_KEY (free developer key) to enable this source'
+        return [], 0, 'UNAUTHORIZED'
 
     params: dict[str, Any] = {
         'q': _guardian_query(query),
@@ -355,17 +438,23 @@ async def _search_guardian(
             await asyncio.sleep(0.3)
         try:
             resp = await client.get(GUARDIAN_SEARCH_URL, params={**params, 'page': page})
-            resp.raise_for_status()
-            body = resp.json().get('response') or {}
-        except (httpx.HTTPError, ValueError) as exc:
-            if page == 1:
-                return [], 0, f'guardian({query}): {exc}'
+            if resp.status_code != 200:
+                raise httpx.HTTPError('Guardian search failed')
+            body = resp.json()['response']
+            raw_list = body['results']
+            if (body.get('status', 'ok') != 'ok' or not isinstance(raw_list, list)
+                    or any(not isinstance(row, dict) for row in raw_list)):
+                raise ValueError
+            pages = int(body.get('pages') or 1)
+        except BudgetSpent:
             break
+        except Exception:
+            return items, candidates, 'UPSTREAM_ERROR' if page == 1 else 'PAGE_FAILED'
 
-        raw_list = body.get('results') or []
         if not raw_list:
             break
 
+        before = len(seen_ids)
         for row in raw_list:
             candidates += 1
             aid = str(row.get('id') or '').strip()
@@ -374,7 +463,10 @@ async def _search_guardian(
             if not aid or not url or aid in seen_ids:
                 continue
             seen_ids.add(aid)
-            pub_dt = _parse_iso(row.get('webPublicationDate'))
+            try:
+                pub_dt = _parse_iso(row.get('webPublicationDate'))
+            except (AttributeError, ValueError):
+                return items, candidates, 'PAGE_FAILED'
             if not _in_window(pub_dt, start, end):
                 continue
             fields = row.get('fields') or {}
@@ -396,11 +488,13 @@ async def _search_guardian(
             if len(items) >= limit:
                 break
 
-        if page >= int(body.get('pages') or 1):
+        if page >= pages:
             break
+        if len(seen_ids) == before:
+            return items, candidates, 'REPEATED_PAGE'
         page += 1
 
-    return items, candidates, None
+    return items, candidates, 'TRUNCATED' if len(items) >= limit else None
 
 
 @mcp.tool()
@@ -425,41 +519,61 @@ async def collect_topic_news(
     try:
         start_dt = _parse_iso(start)
         end_dt = _parse_iso(end)
-    except ValueError as exc:
-        return _error('INVALID_ARGUMENT', f'invalid ISO-8601 timestamp: {exc}')
+    except ValueError:
+        return _error('INVALID_ARGUMENT', 'invalid ISO-8601 timestamp')
     if start_dt and end_dt and start_dt >= end_dt:
         return _error('INVALID_ARGUMENT', 'start must be before end')
 
-    active_sources = [s.strip().lower() for s in (sources or DEFAULT_SOURCES) if s and s.strip()]
+    selected = DEFAULT_SOURCES if sources is None else sources
+    active_sources = [s.strip().lower() for s in selected if s and s.strip()]
     unknown = [s for s in active_sources if s not in ('thepaper', 'google_news', 'guardian')]
     if unknown:
-        return _error('INVALID_ARGUMENT', f'unsupported sources: {unknown}')
+        return _error('INVALID_ARGUMENT', 'unsupported news source')
 
     # 跑满：不做 per-(query,source) 配额，各源翻页到耗尽；max_articles 只作全局安全上限。
     per_bucket = 100000
     limitations: list[str] = []
-    raw_items: list[dict[str, Any]] = []
     candidate_count = 0
 
-    async with _http_client() as client:
+    async with AsyncExitStack() as stack:
+        clients = {}
+        for source in dict.fromkeys(active_sources):
+            try:
+                clients[source] = await stack.enter_async_context(_http_client(source))
+            except Exception:
+                limitations.append(f'{source}:CLIENT_ERROR')
         tasks = []
         for q in clean_queries:
-            if 'thepaper' in active_sources:
-                tasks.append(_search_thepaper(client, q, start_dt, end_dt, per_bucket, fetch_full_text))
-            if 'google_news' in active_sources:
-                tasks.append(_search_google_news(client, q, start_dt, end_dt, per_bucket, allowed_domains))
-            if 'guardian' in active_sources:
-                tasks.append(_search_guardian(client, q, start_dt, end_dt, per_bucket))
-        results = await asyncio.gather(*tasks)
+            if 'thepaper' in clients:
+                tasks.append(('thepaper', _search_thepaper(
+                    clients['thepaper'], q, start_dt, end_dt, per_bucket, fetch_full_text)))
+            if 'google_news' in clients:
+                tasks.append(('google_news', _search_google_news(
+                    clients['google_news'], q, start_dt, end_dt, per_bucket, allowed_domains)))
+            if 'guardian' in clients:
+                tasks.append(('guardian', _search_guardian(
+                    clients['guardian'], q, start_dt, end_dt, per_bucket)))
+        results = await asyncio.gather(*(task for _, task in tasks), return_exceptions=True)
 
     # Interleave results across (query, source) buckets so no single source starves others
     buckets: list[list[dict[str, Any]]] = []
-    for items, cands, err in results:
+    responded = False
+    for (source, _), result in zip(tasks, results):
+        if isinstance(result, (asyncio.CancelledError, BudgetSpent)):
+            raise result
+        if isinstance(result, Exception):
+            limitations.append(f'{source}:UPSTREAM_ERROR')
+            continue
+        items, cands, err = result
         candidate_count += cands
+        if not err or items or err in ('PAGE_FAILED', 'REPEATED_PAGE', 'TRUNCATED'):
+            responded = True
         if items:
             buckets.append(items)
         if err:
-            limitations.append(err)
+            if err not in ('UNAUTHORIZED', 'PAGE_FAILED', 'REPEATED_PAGE', 'TRUNCATED'):
+                err = 'UPSTREAM_ERROR'
+            limitations.append(f'{source}:{err}')
 
     raw_items: list[dict[str, Any]] = []
     max_len = max((len(b) for b in buckets), default=0)
@@ -479,15 +593,20 @@ async def collect_topic_news(
             duplicate_count += 1
             continue
         seen_urls.add(ukey)
-        accepted.append(item)
         if len(accepted) >= max_articles:
-            break
+            issue = f"{item['source_type']}:TRUNCATED"
+            if issue not in limitations:
+                limitations.append(issue)
+            continue
+        accepted.append(item)
 
     # Sort newest first when published_at is available
     accepted.sort(key=lambda x: x.get('published_at') or '', reverse=True)
-    status = 'completed' if accepted and not limitations else ('partial' if accepted else 'failed')
-    if not accepted and limitations:
-        return _error('UPSTREAM_ERROR', '; '.join(limitations[:3]), retryable=True)
+    status = 'partial' if limitations else 'completed'
+    if not responded and limitations:
+        failure = _error('UPSTREAM_ERROR', '; '.join(limitations[:3]), retryable=True)
+        failure['error']['limitations'] = limitations
+        return failure
 
     return {
         'schema_version': '0.1',
@@ -495,6 +614,7 @@ async def collect_topic_news(
         'data': {
             'task_id': task_id,
             'status': status,
+            'truncated': any(s.endswith((':TRUNCATED', ':REPEATED_PAGE')) for s in limitations),
             'sources_used': active_sources,
             'candidate_count': candidate_count,
             'accepted_count': len(accepted),

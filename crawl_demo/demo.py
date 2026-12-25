@@ -1,6 +1,6 @@
 """Assemble everything the demo page shows into one JSON file.
 
-Sources (all already on disk, nothing is recomputed here):
+Sources (pass JSON objects directly, or read the legacy layout):
   outputs/events/<topic>_catalog.json   event catalog (nodes + long tail)
   outputs/chain/<topic>.json            event graph (typed edges with evidence)
   outputs/sentiment/<topic>.json        sentiment / stance aggregates
@@ -16,12 +16,14 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from crawl_demo.chain import load_catalog
+from crawl_demo.chain import check_topic, load_catalog
 from crawl_demo.quality import SCORER_VERSION
+from crawl_demo.sentiment import normalize_summary
 from crawl_demo.storage import CorpusStore
 
 OUT_DIR = Path('outputs/demo')
@@ -30,18 +32,8 @@ SENTIMENT_DIR = Path('outputs/sentiment')
 TOPICS_DIR = Path('outputs/topics')
 ENTITIES_DIR = Path('outputs/entities')
 
-# 议题泳道：按事件名里的关键词归类（透明、可改；图谱的 y 轴用它）
-LANES: list[tuple[str, list[str]]] = [
-    ('丑闻曝光', ['出轨', '婚外情', '曝光', '承认', '致歉', '道歉', '桃色', '不忠', '私德']),
-    ('董事会与调查', ['董事会', '调查', '律所', '审计', '合规', '留任', '罢免', '独立董事', '薪酬']),
-    ('辞职与复职', ['辞任', '辞职', '复职', '临时CEO', '克雷斯', '继任', '遴选', '猎头', '返岗', '回归']),
-    ('国会与听证', ['听证', '国会', '参院', '众院', '议员', '作证', '质询', '外委会', '情报委员会']),
-    ('芯片出口管制', ['芯片', '出口', '管制', 'H200', '走私', '转运', '许可证', '商务部', '黑名单', '俄罗斯', '伊朗']),
-    ('股价与市场', ['股价', '市值', '财报', '市场', '投资者', '做空', '基金', '清算', '股票']),
-    ('政府与政要', ['特朗普', '万斯', '白宫', '马斯克', '卢特尼克', '鲁比奥', '外交部', 'FBI', '司法部', '商务部']),
-    ('媒体与舆论', ['媒体', '报道', '记者', '舆论', '请愿', '声援', '批评', '施压', '民调', '社交']),
-    ('关联人物与公司', ['黄乐', 'Megaspeed', '家属', '女伴', '供应商', '客户']),
-]
+# 兼容单独调用 lane_of 的旧代码；页面只使用本次议题层给出的分类。
+LANES: list[tuple[str, list[str]]] = []
 
 
 def lane_of(label: str) -> str:
@@ -52,7 +44,7 @@ def lane_of(label: str) -> str:
 
 
 def heat(store: CorpusStore, topic: str, start: str, end: str) -> dict[str, Any]:
-    """每天的 keep 量：Bluesky 主帖 / 微博主帖 / 新闻 / 互动（回复+引用）。"""
+    """每天的 keep 量：各平台主帖 / 新闻 / 互动（回复+引用）。"""
     days: dict[str, dict[str, int]] = defaultdict(lambda: Counter())
     for row in store.conn.execute(
         'SELECT p.platform, substr(p.post_time, 1, 10) AS day FROM social_posts p JOIN quality_scores q '
@@ -76,8 +68,9 @@ def heat(store: CorpusStore, topic: str, start: str, end: str) -> dict[str, Any]
     ):
         if row['day']:
             days[row['day']][f"inter_{row['platform']}"] += 1
-    axis = sorted(d for d in days if start[:10] <= d < end[:10])
+    axis = sorted(d for d in days if (not start or start[:10] <= d) and (not end or d < end[:10]))
     keys = ['bluesky', 'weibo', 'news', 'inter_bluesky', 'inter_weibo']
+    keys.extend(sorted({k for d in axis for k in days[d]} - set(keys)))
     series = {k: [days[d].get(k, 0) for d in axis] for k in keys}
     return {'days': axis, 'series': series,
             'totals': {k: sum(v) for k, v in series.items()},
@@ -107,23 +100,46 @@ def corpus_stats(store: CorpusStore, topic: str) -> dict[str, Any]:
     return stats
 
 
-def build(topic: str, db: str, start: str, end: str, description: str, limit: int) -> dict[str, Any]:
-    catalog = load_catalog(topic)
+def _optional(directory: Path, topic: str, root: Path | None = None) -> dict[str, Any] | None:
+    if root is not None:
+        directory = root / directory.name
+    path = directory / f'{topic}.json'
+    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else None
+
+
+def build(topic: str, db: str | Path | CorpusStore, start: str, end: str, description: str, limit: int, *,
+          root: Path | None = None,
+          catalog: dict[str, Any] | None = None, chain: dict[str, Any] | None = None,
+          topics: dict[str, Any] | None = None, entities: dict[str, Any] | None = None,
+          sentiment: dict[str, Any] | None = None) -> dict[str, Any]:
+    """传 catalog 时只组装内存数据；传 root 时只读该目录；均不传时沿用旧布局。"""
+    if root is not None and catalog is not None:
+        raise ValueError('root 与内存 catalog 不能同时使用')
+    if catalog is None:
+        if any(a is not None for a in (chain, topics, entities, sentiment)):
+            raise ValueError('直接传入分析结果时须同时传入 catalog')
+        if not topic or Path(topic).name != topic:
+            raise ValueError('专题标识不能包含路径')
+        if root is None:
+            catalog = load_catalog(topic)
+        else:
+            root = Path(root)
+            path = root / 'events' / f'{topic}_catalog.json'
+            catalog = json.loads(path.read_text(encoding='utf-8'))
+        chain = _optional(CHAIN_DIR, topic, root)
+        topics = _optional(TOPICS_DIR, topic, root)
+        entities = _optional(ENTITIES_DIR, topic, root)
+        sentiment = _optional(SENTIMENT_DIR, topic, root)
+    check_topic(topic, catalog, chain, topics, entities, sentiment)
     events = sorted(catalog['events'], key=lambda e: -e['doc_count'])
     head, tail = events[:limit], events[limit:]
-    chain_path = CHAIN_DIR / f'{topic}.json'
-    chain = json.loads(chain_path.read_text(encoding='utf-8')) if chain_path.exists() else None
-    sent_path = SENTIMENT_DIR / f'{topic}.json'
-    sentiment = json.loads(sent_path.read_text(encoding='utf-8')) if sent_path.exists() else None
     if sentiment:
-        sentiment = {k: v for k, v in sentiment.items() if k != 'items'}
+        sentiment = normalize_summary(sentiment)
     node_quotes = {n['node_id']: n.get('evidence_quotes', []) for n in (chain or {}).get('nodes', [])}
-    topics_path = TOPICS_DIR / f'{topic}.json'
-    topics = json.loads(topics_path.read_text(encoding='utf-8')) if topics_path.exists() else None
     by_id = {t['id']: t for t in (topics or {}).get('topics', [])}
     event_topic = (topics or {}).get('event_topic', {})
-    ent_path = ENTITIES_DIR / f'{topic}.json'
-    entities = json.loads(ent_path.read_text(encoding='utf-8')) if ent_path.exists() else None
+    if entities:
+        entities = {k: v for k, v in entities.items() if k != 'alias_groups'}
     event_entity = (entities or {}).get('event_entity', {})
 
     def topic_of(eid: str) -> tuple[str, list[dict[str, Any]]]:
@@ -132,17 +148,16 @@ def build(topic: str, db: str, start: str, end: str, description: str, limit: in
         top = next((t['label'] for t in picked if t['level'] == 1), '未归类')
         return top, [{'id': t['id'], 'label': t['label'], 'level': t['level']} for t in picked]
 
-    with CorpusStore(db) as store:
+    with (nullcontext(db) if isinstance(db, CorpusStore) else CorpusStore(db)) as store:
         events = []
         for e in head:
             lane, picked = topic_of(e['id'])
-            events.append({'id': e['id'], 'label': e['label'], 'date': e['date'], 'doc_count': e['doc_count'],
-                           'first_doc_time': e['first_doc_time'], 'last_doc_time': e['last_doc_time'],
-                           'kinds': e['kinds'], 'lane': lane, 'topics': picked,
+            events.append({'id': e['id'], 'label': e['label'], 'date': e.get('date'), 'doc_count': e['doc_count'],
+                           'first_doc_time': e.get('first_doc_time'), 'last_doc_time': e.get('last_doc_time'),
+                           'kinds': e.get('kinds', {}), 'lane': lane, 'topics': picked,
                            'entities': event_entity.get(e['id'], []),
                            'quotes': node_quotes.get(e['id'], [])})
-        lanes = [t['label'] for t in (topics or {}).get('topics', []) if t['level'] == 1] or \
-                [name for name, _ in LANES]
+        lanes = [t['label'] for t in by_id.values() if t['level'] == 1]
         return {
             'topic': topic,
             'description': description,
@@ -151,13 +166,13 @@ def build(topic: str, db: str, start: str, end: str, description: str, limit: in
             'stats': corpus_stats(store, topic),
             'heat': heat(store, topic, start, end),
             'events': events,
-            'tail': [{'id': e['id'], 'label': e['label'], 'date': e['date'], 'doc_count': e['doc_count']}
+            'tail': [{'id': e['id'], 'label': e['label'], 'date': e.get('date'), 'doc_count': e['doc_count']}
                      for e in tail],
             'lanes': lanes + ['未归类'],
             'topics': {'topics': (topics or {}).get('topics', []),
                        'topic_edges': (topics or {}).get('topic_edges', []),
                        'flow': (topics or {}).get('flow')} if topics else None,
-            'catalog': {'event_count': catalog.get('event_count'),
+            'catalog': {'event_count': catalog.get('event_count', len(catalog['events'])),
                         'expand_merged': catalog.get('expand_merged')},
             'entities': entities,
             'chain': chain,
@@ -171,12 +186,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description='组装 demo 页面要用的全部数据')
     parser.add_argument('--topic', default='jensen_rumor_geopolitics')
     parser.add_argument('--db', default='data/corpus.db')
+    parser.add_argument('--start')
+    parser.add_argument('--end')
+    parser.add_argument('--description')
     parser.add_argument('--limit', type=int, default=136, help='事件线用前 N 个事件')
     parser.add_argument('--out', type=Path)
     args = parser.parse_args()
     preset = next((p for p in PRESETS.values() if p['topic'] == args.topic), {})
-    start, end = preset.get('start', '2026-09-01T00:00:00Z'), preset.get('end', '2026-12-12T00:00:00Z')
-    data = build(args.topic, args.db, start, end, preset.get('description', args.topic), args.limit)
+    start, end = args.start or preset.get('start', ''), args.end or preset.get('end', '')
+    data = build(args.topic, args.db, start, end, args.description or preset.get('description', args.topic), args.limit)
     out = args.out or (OUT_DIR / f'{args.topic}.json')
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')

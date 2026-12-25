@@ -21,6 +21,32 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
 
 
+class TimeWindow:
+    """UTC [start, end), with the same naive-UTC convention as chain._load_docs."""
+
+    def __init__(self, start: str, end: str) -> None:
+        self.start = self._utc(start)
+        self.end = self._utc(end)
+        if self.start >= self.end:
+            raise ValueError('start must be before end')
+
+    @staticmethod
+    def _utc(value: str) -> datetime:
+        dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return dt.replace(tzinfo=dt.tzinfo or timezone.utc).astimezone(timezone.utc)
+
+    def timestamp(self, value: str | None) -> str | None:
+        if not isinstance(value, str):
+            return None
+        try:
+            dt = self._utc(value)
+        except (ValueError, OverflowError):
+            return None
+        if self.start <= dt < self.end:
+            return dt.isoformat().replace('+00:00', 'Z')
+        return None
+
+
 def normalize_url(url: str) -> str:
     return (url or '').split('#')[0].rstrip('/').lower()
 
@@ -98,6 +124,7 @@ CREATE TABLE IF NOT EXISTS social_posts (
     raw_json TEXT NOT NULL DEFAULT '{}',
     full_text TEXT NOT NULL DEFAULT '',
     embed_text TEXT NOT NULL DEFAULT '',
+    embed_checked INTEGER NOT NULL DEFAULT 0,
     UNIQUE(platform, post_id)
 );
 
@@ -180,6 +207,8 @@ class CorpusStore:
         for col in ('full_text', 'embed_text'):
             if col not in post_cols:
                 self.conn.execute(f"ALTER TABLE social_posts ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+        if 'embed_checked' not in post_cols:
+            self.conn.execute('ALTER TABLE social_posts ADD COLUMN embed_checked INTEGER NOT NULL DEFAULT 0')
 
     def close(self) -> None:
         self.conn.close()
@@ -366,7 +395,8 @@ class CorpusStore:
         self.conn.commit()
         return inserted, duplicates
 
-    def set_post_texts(self, platform: str, updates: dict[str, dict[str, str]]) -> int:
+    def set_post_texts(self, platform: str, updates: dict[str, dict[str, str]], *,
+                       checked_embeds: tuple[str, ...] = ()) -> int:
         """Backfill `full_text` / `embed_text` for existing posts, keyed by post_id."""
         changed = 0
         for post_id, fields in updates.items():
@@ -376,6 +406,12 @@ class CorpusStore:
                         f'UPDATE social_posts SET {col} = ? WHERE platform = ? AND post_id = ?',
                         (fields[col] or '', platform, post_id),
                     ).rowcount
+        if checked_embeds:
+            # A returned post without an embed is definitive; an omitted URI is not.
+            self.conn.executemany(
+                'UPDATE social_posts SET embed_checked = 1 WHERE platform = ? AND post_id = ?',
+                [(platform, pid) for pid in checked_embeds],
+            )
         self.conn.commit()
         return changed
 
@@ -451,7 +487,7 @@ class CorpusStore:
                 1,
                 rp.get('author') or '',
                 '',
-                None,
+                rp.get('post_time'),
                 0,
                 '',
                 rp,

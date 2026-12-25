@@ -10,17 +10,20 @@ Tools:
 from __future__ import annotations
 
 import asyncio
-import sys
 import email.utils
 import html
 import os
 import re
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from typing import Annotated, Any, Literal
 
 import httpx
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
+
+from crawl_demo.benchmark_io import BudgetSpent
+from crawl_demo.news_search_mcp import _collection_client
 
 PLATFORM = Literal['bluesky', 'weibo', 'x']
 INTERACTION_PLATFORM = Literal['bluesky', 'weibo', 'thepaper', 'x']
@@ -54,8 +57,7 @@ def _iso(value: datetime) -> str:
 def _day_buckets(start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
     """Split [start, end) into consecutive 1-day buckets for even temporal coverage.
 
-    searchPosts returns newest-first, so one wide window lets the latest day eat
-    the whole quota; slicing by day and capping each day spreads coverage evenly.
+    Each bucket is paged independently, without a daily quota.
     """
     buckets: list[tuple[datetime, datetime]] = []
     cursor = start
@@ -81,6 +83,28 @@ def _error(code: str, message: str, retryable: bool = False) -> dict:
 
 def _ok(data: dict) -> dict:
     return {'schema_version': '0.1', 'ok': True, 'data': data, 'error': None}
+
+
+def _safe_collection(func):
+    """Never expose HTTP exceptions or response bodies through MCP."""
+    @wraps(func)
+    async def run(*args, **kwargs):
+        try:
+            return await func(*args, **kwargs)
+        except BudgetSpent:
+            raise
+        except Exception:
+            return _error('UPSTREAM_ERROR', 'Collection request failed', True)
+    return run
+
+
+def _post_result(posts: list[dict], issues: list[str], responded: bool) -> dict:
+    if issues and not responded and not posts:
+        code = issues[0]
+        return _error(code, 'Post search failed', code != 'UNAUTHORIZED')
+    return _ok({'posts': posts, 'status': 'partial' if issues else 'completed',
+                'truncated': any(code in ('TRUNCATED', 'PAGE_LIMIT', 'REPEATED_PAGE') for code in issues),
+                'limitations': list(dict.fromkeys(issues))})
 
 
 def _fixture_posts(task_id: str, platform: str, queries: list[str], count: int) -> list[dict]:
@@ -136,17 +160,18 @@ def _fixture_interactions(platform: str, post_ref: str, max_replies: int) -> dic
 
 
 def _client(use_proxy: bool = True) -> httpx.AsyncClient:
-    """Honour HTTPS_PROXY when requested; corporate proxies use self-signed certs."""
-    proxy = (os.getenv('HTTPS_PROXY') or os.getenv('https_proxy')) if use_proxy else None
-    verify = os.getenv('BSKY_VERIFY_TLS', '0') not in {'0', 'false', 'False'}
-    from crawl_demo.benchmark_io import client
-
-    return client(
+    """Only Bluesky opts into proxying. Other platforms always connect directly."""
+    proxy = None
+    verify = True
+    if use_proxy:
+        proxy = os.getenv('BSKY_HTTPS_PROXY') or os.getenv('HTTPS_PROXY') or os.getenv('https_proxy')
+        verify = os.getenv('BSKY_VERIFY_TLS', '0') not in {'0', 'false', 'False'}
+    return _collection_client(
         timeout=25,
         follow_redirects=False,
         headers={'User-Agent': DEFAULT_UA},
         proxy=proxy or None,
-        verify=verify if use_proxy else True,
+        verify=verify,
     )
 
 
@@ -163,15 +188,31 @@ async def _session(client: httpx.AsyncClient, tries: int = 3) -> str | None:
                 f'{APPVIEW}/xrpc/com.atproto.server.createSession',
                 json={'identifier': handle, 'password': password},
             )
+        except BudgetSpent:
+            raise
         except httpx.HTTPError as exc:
             if attempt == tries - 1:
-                print(f'[social] bluesky session failed: {type(exc).__name__}: {exc}', file=sys.stderr)
-                return None
+                if isinstance(exc, httpx.RequestError):
+                    raise type(exc)('Bluesky session request failed') from None
+                raise httpx.HTTPError('Bluesky session request failed') from None
             await asyncio.sleep(3 * (attempt + 1))
             continue
+        except Exception:
+            raise httpx.RequestError('Bluesky session request failed') from None
+        if response.status_code == 429 or response.status_code >= 500:
+            if attempt < tries - 1:
+                await asyncio.sleep(3 * (attempt + 1))
+                continue
+            raise httpx.HTTPError(f'Bluesky session HTTP {response.status_code}')
         if response.status_code >= 400:
             return None
-        return (response.json() or {}).get('accessJwt')
+        try:
+            token = response.json().get('accessJwt')
+        except (ValueError, AttributeError):
+            raise httpx.HTTPError('Invalid Bluesky session response') from None
+        if not token:
+            raise httpx.HTTPError('Missing Bluesky session token')
+        return token
     return None
 
 
@@ -200,12 +241,14 @@ async def _bluesky_search(
         return _error('UNAUTHORIZED', 'Bluesky rejected the app password session')
     if response.status_code == 429:
         return _error('UPSTREAM_ERROR', 'Bluesky rate limited the request', True)
-    if response.status_code >= 400:
+    if response.status_code != 200:
         return _error('UPSTREAM_ERROR', f'Bluesky HTTP {response.status_code}', response.status_code >= 500)
     from crawl_demo.benchmark_io import observe
 
     data = response.json()
-    for post in data.get('posts') or []:
+    if not isinstance(data, dict) or not isinstance(data.get('posts'), list) or data.get('error'):
+        return _error('UPSTREAM_ERROR', 'Invalid Bluesky search response', True)
+    for post in data['posts']:
         observe(response, post.get('uri') or '', str((post.get('record') or {}).get('text') or ''))
     return data
 
@@ -305,8 +348,6 @@ def _flatten_bsky_replies(
 
 
 async def _bounded_context_request(send, *args, **kwargs):
-    from crawl_demo.benchmark_io import BudgetSpent
-
     try:
         return await send(*args, **kwargs)
     except BudgetSpent:
@@ -530,6 +571,7 @@ async def _thepaper_comments(cont_id: str, max_replies: int) -> dict:
     total_available = 0
     page_num = 1
     page_size = min(max(max_replies, 1), 20)
+    limitations: list[str] = []
 
     async with _client(use_proxy=False) as client:
         page = 1
@@ -538,27 +580,32 @@ async def _thepaper_comments(cont_id: str, max_replies: int) -> dict:
                 break
             if page > 1:
                 await asyncio.sleep(0.25)
-            resp = await _bounded_context_request(client.post,
-                'https://api.thepaper.cn/comment/news/comment/talkList',
-                json={
-                    'contId': str(cont_id),
-                    'contType': 1,
-                    'pageNum': page_num,
-                    'pageSize': page_size,
-                    'sortType': 1,
-                },
-                headers={'Referer': f'https://www.thepaper.cn/newsDetail_forward_{cont_id}'},
-            )
-            if resp is None:
-                break
-            if resp.status_code >= 400:
+            try:
+                resp = await _bounded_context_request(client.post,
+                    'https://api.thepaper.cn/comment/news/comment/talkList',
+                    json={
+                        'contId': str(cont_id),
+                        'contType': 1,
+                        'pageNum': page_num,
+                        'pageSize': page_size,
+                        'sortType': 1,
+                    },
+                    headers={'Referer': f'https://www.thepaper.cn/newsDetail_forward_{cont_id}'},
+                )
+                if resp is None:
+                    break
+                if resp.status_code != 200:
+                    raise httpx.HTTPError('ThePaper comments failed')
+                data = resp.json()['data']
+                rows = data['list']
+                if not isinstance(rows, list):
+                    raise ValueError
+                total_available = int(data.get('total') or total_available)
+            except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
                 if page == 1:
-                    return _error('UPSTREAM_ERROR', f'ThePaper comments HTTP {resp.status_code}', resp.status_code >= 500)
+                    return _error('UPSTREAM_ERROR', 'ThePaper comments failed', True)
+                limitations.append('PAGE_FAILED')
                 break
-            body = resp.json() or {}
-            data = body.get('data') or {}
-            total_available = int(data.get('total') or total_available)
-            rows = data.get('list') or []
             if not rows:
                 break
             for row in rows:
@@ -589,6 +636,8 @@ async def _thepaper_comments(cont_id: str, max_replies: int) -> dict:
     return _ok({
         'post_ref': str(cont_id),
         'platform': 'thepaper',
+        'status': 'partial' if limitations else 'completed',
+        'limitations': limitations,
         'replies': replies,
         'quotes': [],
         'reposted_by': [],
@@ -644,11 +693,25 @@ async def _weibo_search(
     posts: list[dict] = []
     seen_ids: set[str] = set()
 
-    from crawl_demo.benchmark_io import BudgetSpent, observe
+    from crawl_demo.benchmark_io import observe
 
-    def _parse_page(response: httpx.Response) -> dict:
+    raw_seen: set[str] = set()
+    issues: list[str] = []
+    responded = False
+
+    def _parse_page(response: httpx.Response) -> tuple[dict, list[str], datetime | None, bool]:
         body = response.json() or {}
+        if body.get('ok') in (-100, '-100'):
+            raise PermissionError('weibo login required')
         data = body.get('data') or {}
+        if body.get('ok') in (0, '0') and any(
+            word in str(body.get('msg') or '') for word in ('暂无', '没有更多', '没有找到', '未找到', '无结果', '还没有内容')
+        ):
+            return {}, [], None, False
+        if body.get('ok', 1) not in (1, '1') or not isinstance(data.get('cards'), list):
+            raise ValueError
+        page_ids: list[str] = []
+        newest: datetime | None = None
         for card in data.get('cards') or []:
             subcards = card.get('card_group') or [card]
             for sub in subcards:
@@ -657,10 +720,15 @@ async def _weibo_search(
                     continue
                 mid = str(mblog.get('id') or mblog.get('mid') or '')
                 observe(response, f'weibo:{mid}' if mid else '', str(mblog.get('text') or ''))
-                if not mid or mid in seen_ids:
+                if not mid:
                     continue
+                page_ids.append(mid)
                 post_time = _parse_weibo_time(mblog.get('created_at'))
                 dt = _parse(post_time)
+                if dt is not None and (newest is None or dt > newest):
+                    newest = dt
+                if mid in seen_ids:
+                    continue
                 if dt is not None and (dt < start or dt >= end):
                     continue
                 seen_ids.add(mid)
@@ -682,8 +750,10 @@ async def _weibo_search(
                     'synthetic': False,
                 })
                 if len(posts) >= max_posts:
-                    return {}
-        return data.get('cardlistInfo') or {}
+                    return data.get('cardlistInfo') or {}, page_ids, newest, False
+        repeated = bool(page_ids) and all(mid in raw_seen for mid in page_ids)
+        raw_seen.update(page_ids)
+        return data.get('cardlistInfo') or {}, page_ids, newest, repeated
 
     async with _client(use_proxy=False) as client:
         for query in [q.strip() for q in queries if q.strip()][:8]:
@@ -691,7 +761,8 @@ async def _weibo_search(
                 break
             session: dict = {}
             page = 1
-            while True:
+            raw_seen.clear()
+            while page <= 200:
                 if len(posts) >= max_posts:
                     break
                 params = {
@@ -702,21 +773,37 @@ async def _weibo_search(
                 params.update(session)
                 try:
                     resp = await client.get('https://m.weibo.cn/api/container/getIndex', params=params, headers=headers)
+                    if (resp.status_code in (401, 403) or 'Sina Visitor System' in resp.text
+                            or (300 <= resp.status_code < 400 and 'passport' in resp.headers.get('location', ''))):
+                        raise PermissionError
+                    if resp.status_code != 200:
+                        raise httpx.HTTPError('Weibo search failed')
+                    info, page_ids, newest, repeated = _parse_page(resp)
+                    responded = True
                 except BudgetSpent:
                     break
-                if resp.status_code >= 400 or 'Sina Visitor System' in resp.text:
-                    if page == 1:
-                        return _error('UNAUTHORIZED', 'Weibo rejected WEIBO_COOKIE (visitor redirect or HTTP error)')
+                except PermissionError:
+                    issues.append('UNAUTHORIZED')
+                    return _post_result(posts, issues, responded)
+                except Exception:
+                    issues.append('PAGE_FAILED' if page > 1 else 'UPSTREAM_ERROR')
                     break
-                before = len(posts)
-                info = _parse_page(resp)
                 session = {}
                 if info.get('search_ssid'):
                     session['search_ssid'] = info['search_ssid']
                 if info.get('search_vsid'):
                     session['search_vsid'] = info['search_vsid']
-                # 这页没有新增帖子（分页失效 / 限流），停止继续翻页
-                if not info or len(posts) == before:
+                # 翻页到没有新帖子（分页耗尽 / 重复页）为止；某页全是时间窗外的帖子不算结束，
+                # 因为搜索接口按时间倒序返回，要一直翻到窗口开始之前。
+                if not page_ids or len(posts) >= max_posts:
+                    break
+                if newest is not None and newest < start:
+                    break
+                if repeated:
+                    issues.append('REPEATED_PAGE')
+                    break
+                if page == 200:
+                    issues.append('PAGE_LIMIT')
                     break
                 page += 1
                 await asyncio.sleep(0.3)
@@ -726,8 +813,12 @@ async def _weibo_search(
                     post['full_text'] = await _weibo_long_text(client, post['post_id'], headers) or ''
                 except BudgetSpent:
                     break
+                except Exception:
+                    post['full_text'] = ''
                 await asyncio.sleep(0.3)
-    return _ok({'posts': posts[:max_posts]})
+    if len(posts) >= max_posts:
+        issues.append('TRUNCATED')
+    return _post_result(posts, issues, responded)
 
 
 async def _weibo_interactions(mid: str, max_replies: int, max_reposts: int) -> dict:
@@ -856,6 +947,7 @@ def _timeline(posts: list[dict], start: datetime, end: datetime, granularity: st
 
 
 @mcp.tool()
+@_safe_collection
 async def collect_social_posts(
     task_id: Annotated[str, Field(min_length=1, max_length=128)],
     platform: Annotated[str, Field(pattern='^(bluesky|weibo|x)$')],
@@ -869,12 +961,16 @@ async def collect_social_posts(
     synthetic: Annotated[bool, Field(description='true 时使用合成数据，仅用于联调')] = False,
 ) -> dict:
     """Collect public social posts for a topic; optionally enrich top posts with replies/reposts."""
-    window_end = _parse(end) or _now()
-    window_start = _parse(start) or (window_end - timedelta(hours=48))
+    try:
+        window_end = _parse(end) or _now()
+        window_start = _parse(start) or (window_end - timedelta(hours=48))
+    except ValueError:
+        return _error('INVALID_ARGUMENT', 'invalid ISO-8601 timestamp')
     if window_start >= window_end:
         return _error('INVALID_ARGUMENT', 'start must be before end')
-    if not [q for q in queries if q.strip()]:
-        return _error('INVALID_ARGUMENT', 'queries must not be blank')
+    clean_queries = [q.strip() for q in queries if q.strip()]
+    if not 1 <= len(clean_queries) <= 8 or not 1 <= max_posts <= 100000:
+        return _error('INVALID_ARGUMENT', 'expected 1–8 queries and max_posts between 1 and 100000')
 
     if synthetic:
         posts = _fixture_posts(task_id, platform, queries, min(max_posts, 5))
@@ -887,29 +983,32 @@ async def collect_social_posts(
         })
 
     if platform == 'weibo':
-        wb = await _weibo_search(queries, window_start, window_end, max_posts)
+        wb = await _weibo_search(clean_queries, window_start, window_end, max_posts)
         if not wb.get('ok'):
             return wb
         collected = wb['data']['posts']
         if include_interactions:
             top_posts = sorted(collected, key=lambda p: (p.get('reply_count', 0) + p.get('repost_count', 0)), reverse=True)[:10]
             for post in top_posts:
-                inter = await _weibo_interactions(post['post_id'], max_replies_per_post, max_quotes_per_post)
+                try:
+                    inter = await _weibo_interactions(post['post_id'], max_replies_per_post, max_quotes_per_post)
+                except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+                    continue
                 if inter.get('ok'):
                     post['interactions'] = inter['data']
         return _ok({
-            'task_id': task_id, 'platform': 'weibo', 'posts': collected,
-            'count': len(collected), 'synthetic': False, 'limitations': [],
+            **wb['data'], 'task_id': task_id, 'platform': 'weibo',
+            'count': len(collected), 'synthetic': False,
         })
 
     if platform != 'bluesky':
-        return _error('UNAUTHORIZED', f'{platform} adapter needs authorized credentials')
+        return _error('UNAUTHORIZED', 'Unsupported social platform')
 
     collected: list[dict] = []
     limitations: list[str] = []
     seen_ids: set[str] = set()
-    clean_queries = [q.strip() for q in queries if q.strip()][:8]
-    from crawl_demo.benchmark_io import BudgetSpent, day_order
+    responded = False
+    from crawl_demo.benchmark_io import day_order
 
     day_buckets = day_order(_day_buckets(window_start, window_end))
     async with _client(use_proxy=True) as client:
@@ -918,47 +1017,59 @@ async def collect_social_posts(
             return _error('UNAUTHORIZED', 'set BSKY_HANDLE and BSKY_APP_PASSWORD')
         exhausted = False
         for query in clean_queries:
-            if len(collected) >= max_posts:
+            if exhausted or len(collected) >= max_posts:
                 break
             for day_start, day_end in day_buckets:
                 if exhausted or len(collected) >= max_posts:
                     break
                 cursor: str | None = None
+                cursors: set[str] = set()
                 # 每一天都翻页到耗尽（cursor 空），不设每日配额，把量打满。
                 while True:
                     try:
                         result = await _bluesky_search(client, token, query, day_start, day_end, 100, cursor)
+                        if result.get('error'):
+                            err = result['error']
+                            if err.get('code') == 'UNAUTHORIZED':
+                                limitations.append('UNAUTHORIZED')
+                                exhausted = True
+                            else:
+                                limitations.append('PAGE_FAILED' if cursor else 'UPSTREAM_ERROR')
+                                if err.get('retryable'):
+                                    await asyncio.sleep(1.0)
+                            break
+                        posts = result['posts']
+                        if not isinstance(posts, list):
+                            raise ValueError
+                        mapped_posts = [_map_bluesky(post) for post in posts]
+                        if any(not post['post_id'] for post in mapped_posts):
+                            raise ValueError
+                        responded = True
                     except BudgetSpent:
                         exhausted = True
                         break
-                    if 'error' in result and result.get('error'):
-                        err = result['error']
-                        if err.get('code') == 'UNAUTHORIZED':
-                            return result
-                        limitations.append(err.get('message', ''))
-                        if err.get('retryable'):
-                            await asyncio.sleep(1.0)
+                    except Exception:
+                        limitations.append('PAGE_FAILED' if cursor else 'UPSTREAM_ERROR')
                         break
-                    posts = result.get('posts') or []
-                    if not posts:
-                        break
-                    added_this_page = 0
-                    for post in posts:
-                        mapped = _map_bluesky(post)
+                    for mapped in mapped_posts:
                         if mapped['post_id'] in seen_ids:
                             continue
                         seen_ids.add(mapped['post_id'])
                         mapped['matched_query'] = query
                         collected.append(mapped)
-                        added_this_page += 1
                         if len(collected) >= max_posts:
                             break
                     cursor = result.get('cursor')
-                    # 一页全是重复（重叠关键词的子集），再往下翻也翻不到新帖，停。
-                    if added_this_page == 0 or not cursor:
+                    # A duplicate-only page can precede fresh posts for overlapping queries.
+                    if len(collected) >= max_posts or not cursor:
                         break
+                    if not isinstance(cursor, str) or cursor in cursors:
+                        limitations.append('REPEATED_PAGE')
+                        break
+                    cursors.add(cursor)
 
-        collected = collected[:max_posts]
+        if len(collected) >= max_posts:
+            limitations.append('TRUNCATED')
         if include_interactions and collected:
             top_posts = sorted(
                 collected,
@@ -967,17 +1078,21 @@ async def collect_social_posts(
             )[:10]
             for post in top_posts:
                 if post.get('post_uri'):
-                    post['interactions'] = await _bluesky_interactions(
-                        client, token, post['post_uri'], max_replies_per_post, max_quotes_per_post, 10
-                    )
+                    try:
+                        post['interactions'] = await _bluesky_interactions(
+                            client, token, post['post_uri'], max_replies_per_post, max_quotes_per_post, 10
+                        )
+                    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+                        continue
 
-    return _ok({
-        'task_id': task_id, 'platform': platform, 'posts': collected,
-        'count': len(collected), 'synthetic': False, 'limitations': limitations,
-    })
+    result = _post_result(collected, limitations, responded)
+    if result['ok']:
+        result['data'].update(task_id=task_id, platform=platform, count=len(collected), synthetic=False)
+    return result
 
 
 @mcp.tool()
+@_safe_collection
 async def collect_post_interactions(
     task_id: Annotated[str, Field(min_length=1, max_length=128)],
     platform: Annotated[str, Field(pattern='^(bluesky|weibo|thepaper|x)$')],
@@ -1011,7 +1126,7 @@ async def collect_post_interactions(
             data = await _bluesky_interactions(client, token, post_ref, max_replies, max_quotes, max_reposts)
             return _ok({'task_id': task_id, **data})
 
-    return _error('UNAUTHORIZED', f'{platform} adapter needs authorized credentials')
+    return _error('UNAUTHORIZED', 'Unsupported interaction platform')
 
 
 @mcp.tool()

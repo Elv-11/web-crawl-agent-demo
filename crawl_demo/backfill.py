@@ -14,32 +14,38 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import time
 
 from dotenv import load_dotenv
 
 from crawl_demo import social_mcp
-from crawl_demo.storage import CorpusStore
+from crawl_demo.benchmark_io import BudgetSpent
+from crawl_demo.storage import CorpusStore, TimeWindow
 
 BATCH = 25
 
 
-async def backfill_bluesky(store: CorpusStore, topic: str, after_id: int, concurrency: int) -> dict:
-    rows = store.conn.execute(
-        "SELECT id, post_id, post_uri FROM social_posts WHERE topic = ? AND platform = 'bluesky' "
-        "AND embed_text = '' AND post_uri != '' AND id > ? ORDER BY id",
+async def backfill_bluesky(store: CorpusStore, topic: str, after_id: int, concurrency: int,
+                           *, window: TimeWindow | None = None) -> dict:
+    rows = [r for r in store.conn.execute(
+        "SELECT id, post_id, post_uri, post_time FROM social_posts WHERE topic = ? AND platform = 'bluesky' "
+        "AND embed_text = '' AND embed_checked = 0 AND post_uri != '' AND id > ? ORDER BY id",
         (topic, after_id),
-    ).fetchall()
+    ) if window is None or window.timestamp(r['post_time'])]
     batches = [rows[i:i + BATCH] for i in range(0, len(rows), BATCH)]
-    stats = {'candidates': len(rows), 'requests': 0, 'with_embed': 0, 'errors': 0, 'last_id': after_id}
+    stats = {'candidates': len(rows), 'requests': 0, 'with_embed': 0, 'errors': 0, 'last_id': after_id,
+             'filled': 0, 'empty': 0, 'failed': 0, 'missing': 0}
+    if not rows:
+        return stats
     sem = asyncio.Semaphore(concurrency)
     async with social_mcp._client(use_proxy=True) as client:
         token = await social_mcp._session(client)
-        if token is None:
+        if not token:
             raise SystemExit('Bluesky session failed: load .env.social and set HTTPS_PROXY')
 
-        async def fetch(batch: list) -> dict[str, dict[str, str]]:
+        async def fetch(batch: list) -> dict[str, str]:
             async with sem:
                 for attempt in range(4):
                     resp = await client.get(
@@ -47,49 +53,65 @@ async def backfill_bluesky(store: CorpusStore, topic: str, after_id: int, concur
                         params={'uris': [r['post_uri'] for r in batch]},
                         headers={'Authorization': f'Bearer {token}'},
                     )
-                    if resp.status_code == 429 or resp.status_code >= 500:
+                    if attempt < 3 and (resp.status_code == 429 or resp.status_code >= 500):
                         await asyncio.sleep(2 ** attempt * 5)
                         continue
                     break
-                stats['requests'] += 1
                 if resp.status_code != 200:
-                    stats['errors'] += 1
-                    return {}
-                out = {}
-                for post in resp.json().get('posts') or []:
-                    text = social_mcp._bsky_embed_text(post)
-                    if text:
-                        out[post['uri'].rsplit('/', 1)[-1]] = {'embed_text': text}
-                return out
+                    raise RuntimeError('getPosts failed')
+                posts = resp.json()['posts']
+                if not isinstance(posts, list):
+                    raise ValueError('invalid getPosts response')
+                return {post['uri']: social_mcp._bsky_embed_text(post) for post in posts}
 
         for i in range(0, len(batches), concurrency * 4):
             chunk = batches[i:i + concurrency * 4]
-            results = await asyncio.gather(*(fetch(b) for b in chunk))
-            for res in results:
-                stats['with_embed'] += len(res)
-                store.set_post_texts('bluesky', res)
+            results = await asyncio.gather(*(fetch(b) for b in chunk), return_exceptions=True)
+            for batch, res in zip(chunk, results):
+                stats['requests'] += 1
+                if isinstance(res, (asyncio.CancelledError, BudgetSpent)):
+                    raise res
+                if isinstance(res, Exception):
+                    stats['errors'] += 1
+                    stats['failed'] += len(batch)
+                    continue
+                found = {r['post_id']: res[r['post_uri']] for r in batch if r['post_uri'] in res}
+                updates = {pid: {'embed_text': text} for pid, text in found.items() if text}
+                stats['missing'] += len(batch) - len(found)
+                stats['empty'] += len(found) - len(updates)
+                stats['filled'] += store.set_post_texts('bluesky', updates, checked_embeds=tuple(found))
+                stats['with_embed'] = stats['filled']
             stats['last_id'] = chunk[-1][-1]['id']
-            print(f"[bluesky] {stats['requests']}/{len(batches)} requests, with_embed={stats['with_embed']}, "
-                  f"errors={stats['errors']}, last_id={stats['last_id']}", flush=True)
+            if window is None:
+                print(f"[bluesky] {stats['requests']}/{len(batches)} requests, with_embed={stats['with_embed']}, "
+                      f"errors={stats['errors']}, last_id={stats['last_id']}", flush=True)
     return stats
 
 
-async def backfill_weibo(store: CorpusStore, topic: str, delay: float) -> dict:
-    rows = store.conn.execute(
-        "SELECT post_id FROM social_posts WHERE topic = ? AND platform = 'weibo' "
-        "AND full_text = '' AND text LIKE '%全文' ORDER BY id",
+async def backfill_weibo(store: CorpusStore, topic: str, delay: float, *, window: TimeWindow | None = None) -> dict:
+    rows = [r for r in store.conn.execute(
+        "SELECT post_id, post_time, text, raw_json FROM social_posts WHERE topic = ? AND platform = 'weibo' "
+        "AND full_text = '' AND (rtrim(text) LIKE '%全文' OR raw_json LIKE '%\"is_long_text\"%') ORDER BY id",
         (topic,),
-    ).fetchall()
+    ) if (window is None or window.timestamp(r['post_time']))
+        and (r['text'].rstrip().endswith('全文') or json.loads(r['raw_json']).get('is_long_text'))]
+    stats = {'candidates': len(rows), 'filled': 0, 'failed': 0, 'empty': 0}
+    if not rows:
+        return stats
     cookie = os.getenv('WEIBO_COOKIE', '').strip()
     if not cookie:
         raise SystemExit('set WEIBO_COOKIE')
     headers = {'User-Agent': social_mcp.DEFAULT_UA, 'Referer': 'https://m.weibo.cn/', 'Cookie': cookie,
                'X-Requested-With': 'XMLHttpRequest'}
-    stats = {'candidates': len(rows), 'filled': 0, 'failed': 0}
     consecutive_fail = 0
     async with social_mcp._client(use_proxy=False) as client:
         for n, row in enumerate(rows, 1):
-            text = await social_mcp._weibo_long_text(client, row['post_id'], headers)
+            try:
+                text = await social_mcp._weibo_long_text(client, row['post_id'], headers)
+            except BudgetSpent:
+                raise
+            except Exception:
+                text = None
             if text:
                 store.set_post_texts('weibo', {row['post_id']: {'full_text': text}})
                 stats['filled'] += 1
@@ -98,9 +120,10 @@ async def backfill_weibo(store: CorpusStore, topic: str, delay: float) -> dict:
                 stats['failed'] += 1
                 consecutive_fail += 1
                 if consecutive_fail >= 20:
-                    print('[weibo] 20 consecutive failures, likely rate limited; stopping (rerun to resume)')
+                    if window is None:
+                        print('[weibo] 20 consecutive failures, likely rate limited; stopping (rerun to resume)')
                     break
-            if n % 100 == 0:
+            if window is None and n % 100 == 0:
                 print(f"[weibo] {n}/{len(rows)} filled={stats['filled']} failed={stats['failed']}", flush=True)
             await asyncio.sleep(delay)
     return stats

@@ -12,12 +12,14 @@ import argparse
 import asyncio
 import json
 import time
+from collections.abc import Awaitable
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
 
-from crawl_demo.news_search_mcp import collect_topic_news
+from crawl_demo.benchmark_io import BudgetSpent
+from crawl_demo.news_search_mcp import DEFAULT_SOURCES, collect_topic_news
 from crawl_demo.social_mcp import collect_post_interactions, collect_social_posts
 from crawl_demo.storage import CorpusStore
 
@@ -68,6 +70,43 @@ PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+_SOURCES = {'thepaper', 'google_news', 'guardian', 'bluesky', 'weibo', 'thepaper_comments'}
+_ERROR_CODES = {'UNAUTHORIZED', 'UPSTREAM_ERROR', 'INVALID_ARGUMENT', 'CLIENT_ERROR',
+                'PAGE_FAILED', 'REPEATED_PAGE', 'PAGE_LIMIT', 'TRUNCATED', 'PARTIAL', 'FAILED'}
+
+
+async def _collect(request: Awaitable[dict], sources: list[str], field: str) -> tuple[dict, str, list[str]]:
+    """Normalize MCP results at the audit boundary; never copy free-form messages."""
+    try:
+        result = await request
+    except BudgetSpent:
+        raise
+    except Exception:
+        result = {'ok': False, 'error': {'code': 'UPSTREAM_ERROR'}}
+    data = result.get('data') or {}
+    error = result.get('error') or {}
+    limitations = data.get('limitations') or error.get('limitations') or []
+    truncated = data.get('truncated') or data.get('status') == 'truncated'
+    if not result.get('ok') or data.get('status') == 'failed' or not isinstance(data.get(field), list):
+        status = 'failed'
+    elif limitations or data.get('status') == 'partial' or truncated:
+        status = 'partial'
+    else:
+        return data, 'completed', []
+
+    fallback = 'TRUNCATED' if truncated else status.upper()
+    issues = []
+    for reason in limitations or [error.get('code')]:
+        source, _, code = (reason if isinstance(reason, str) else '').rpartition(':')
+        if code not in _ERROR_CODES:
+            code = fallback
+        for name in ([source] if source in sources else sources):
+            issue = f"{name if name in _SOURCES else 'unknown'}:{code}"
+            if issue not in issues:
+                issues.append(issue)
+    return data, status, issues
+
+
 async def ingest_topic(
     store: CorpusStore,
     *,
@@ -84,8 +123,11 @@ async def ingest_topic(
     social_platform: str | None = None,
     social_only: bool = False,
     max_social_posts: int = 100,
+    strict_collection: bool = False,
 ) -> dict[str, Any]:
-    active_sources = sources or ['thepaper', 'google_news']
+    """In strict mode search_errors identifies incomplete searches, not optional enrichment."""
+    selected = DEFAULT_SOURCES if sources is None else sources
+    active_sources = [] if social_only else [s.strip().lower() for s in selected if s.strip()]
     summary: dict[str, Any] = {
         'topic': topic,
         'round_no': round_no,
@@ -98,14 +140,21 @@ async def ingest_topic(
         'comments_duplicates': 0,
         'social_inserted': 0,
         'errors': [],
+        'search_errors': [],
     }
 
+    def report(issues: list[str], *, search: bool = True) -> str | None:
+        summary['errors'].extend(issues)
+        if strict_collection and search:
+            summary['search_errors'].extend(issues)
+        return '; '.join(issues) or None
+
     # 1. Incremental news ingestion per query (isolated so one query failure doesn't drop others)
-    for idx, query in enumerate([] if social_only else queries):
+    for idx, query in enumerate(queries if active_sources else []):
         if idx > 0:
             await asyncio.sleep(0.3)
         t0 = time.monotonic()
-        res = await collect_topic_news(
+        data, status, issues = await _collect(collect_topic_news(
             task_id=f'{topic}-r{round_no}-q{idx + 1}',
             queries=[query],
             start=start,
@@ -114,100 +163,76 @@ async def ingest_topic(
             sources=active_sources,
             allowed_domains=allowed_domains,
             fetch_full_text=True,
-        )
+        ), active_sources, 'items')
         elapsed = int((time.monotonic() - t0) * 1000)
-        if not res.get('ok'):
-            err_msg = str((res.get('error') or {}).get('message') or 'unknown error')
-            summary['errors'].append(f'news({query}): {err_msg}')
-            store.log_run(
-                topic=topic, round_no=round_no, tool='collect_topic_news',
-                query=query, source=','.join(active_sources),
-                window_start=start, window_end=end, status='failed',
-                fetched_count=0, inserted_count=0, duplicate_count=0,
-                elapsed_ms=elapsed, error=err_msg[:300],
-            )
-            continue
-
-        items = (res.get('data') or {}).get('items') or []
-        ins, dup, reprints = store.upsert_news(topic, items, round_no=round_no)
+        items = data['items'] if status != 'failed' else []
+        ins, dup, reprints = (0, 0, 0)
+        if items:
+            ins, dup, reprints = store.upsert_news(topic, items, round_no=round_no, upgrade_body=True)
         summary['news_fetched'] += len(items)
         summary['news_inserted'] += ins
         summary['news_duplicates'] += dup
         summary['news_reprints'] += reprints
         store.log_run(
             topic=topic, round_no=round_no, tool='collect_topic_news',
-            query=query, source=','.join(active_sources),
-            window_start=start, window_end=end, status='completed',
+            query=query, source=','.join(s if s in _SOURCES else 'unknown' for s in active_sources),
+            window_start=start, window_end=end, status=status, error=report(issues),
             fetched_count=len(items), inserted_count=ins + reprints, duplicate_count=dup,
             elapsed_ms=elapsed,
         )
 
     # 2. Fetch comments for ThePaper articles that have comments and haven't been fetched yet
-    pending = [] if social_only else store.pending_thepaper_articles_for_comments(topic, limit=max_comment_articles)
+    pending = []
+    if 'thepaper' in active_sources and max_comment_articles > 0 and max_replies_per_article > 0:
+        pending = store.pending_thepaper_articles_for_comments(topic, limit=max_comment_articles)
     for idx, art in enumerate(pending):
         if idx > 0:
             await asyncio.sleep(0.25)
         cont_id = art['article_id']
         t0 = time.monotonic()
-        res = await collect_post_interactions(
+        data, status, issues = await _collect(collect_post_interactions(
             task_id=f'{topic}-r{round_no}-c{idx + 1}',
             platform='thepaper',
             post_ref=cont_id,
             max_replies=max_replies_per_article,
-        )
+        ), ['thepaper_comments'], 'replies')
         elapsed = int((time.monotonic() - t0) * 1000)
-        if not res.get('ok'):
-            err_msg = str((res.get('error') or {}).get('message') or 'unknown error')
-            summary['errors'].append(f'thepaper_comments({cont_id}): {err_msg}')
-            store.log_run(
-                topic=topic, round_no=round_no, tool='collect_post_interactions',
-                query=cont_id, source='thepaper',
-                window_start=start, window_end=end, status='failed',
-                fetched_count=0, inserted_count=0, duplicate_count=0,
-                elapsed_ms=elapsed, error=err_msg[:300],
-            )
-            continue
-
-        data = res.get('data') or {}
-        ins, dup = store.upsert_interactions(topic, 'thepaper', cont_id, data)
-        summary['comments_articles_processed'] += 1
+        ins, dup = 0, 0
+        if status != 'failed':
+            ins, dup = store.upsert_interactions(topic, 'thepaper', cont_id, data)
+            summary['comments_articles_processed'] += 1
         summary['comments_inserted'] += ins
         summary['comments_duplicates'] += dup
         store.log_run(
             topic=topic, round_no=round_no, tool='collect_post_interactions',
             query=cont_id, source='thepaper',
-            window_start=start, window_end=end, status='completed',
+            window_start=start, window_end=end, status=status, error=report(issues, search=False),
             fetched_count=int(data.get('reply_count') or 0),
             inserted_count=ins, duplicate_count=dup, elapsed_ms=elapsed,
         )
 
     # 3. Optional social platform ingestion (bluesky / weibo)
-    if social_platform:
+    # MCP accepts at most eight queries per batch. Never silently discard later queries.
+    if not social_platform:
+        return summary
+    for offset in range(0, len(queries), 8):
+        batch = queries[offset:offset + 8]
         t0 = time.monotonic()
-        res = await collect_social_posts(
-            task_id=f'{topic}-r{round_no}-soc',
+        data, status, issues = await _collect(collect_social_posts(
+            task_id=f'{topic}-r{round_no}-soc{offset // 8 + 1}',
             platform=social_platform,
-            queries=queries[:8],
+            queries=batch,
             start=start,
             end=end,
             max_posts=max_social_posts,
             # 互动按 §9.4 的挑帖规则单独采：python -m crawl_demo.interactions
             include_interactions=False,
             synthetic=False,
-        )
+        ), [social_platform], 'posts')
         elapsed = int((time.monotonic() - t0) * 1000)
-        if not res.get('ok'):
-            err_msg = str((res.get('error') or {}).get('message') or 'unknown error')
-            summary['errors'].append(f'social({social_platform}): {err_msg}')
-            store.log_run(
-                topic=topic, round_no=round_no, tool='collect_social_posts',
-                query=','.join(queries[:4]), source=social_platform,
-                window_start=start, window_end=end, status='failed',
-                fetched_count=0, inserted_count=0, duplicate_count=0,
-                elapsed_ms=elapsed, error=err_msg[:300],
-            )
-        else:
-            posts = (res.get('data') or {}).get('posts') or []
+        posts = data['posts'] if status != 'failed' else []
+        ins, dup = 0, 0
+        if posts:
             ins, dup = store.upsert_social_posts(topic, posts, round_no=round_no)
             summary['social_inserted'] += ins
             for post in posts:
@@ -217,13 +242,13 @@ async def ingest_topic(
                     c_ins, c_dup = store.upsert_interactions(topic, social_platform, ref, inter)
                     summary['comments_inserted'] += c_ins
                     summary['comments_duplicates'] += c_dup
-            store.log_run(
-                topic=topic, round_no=round_no, tool='collect_social_posts',
-                query=','.join(queries[:4]), source=social_platform,
-                window_start=start, window_end=end, status='completed',
-                fetched_count=len(posts), inserted_count=ins, duplicate_count=dup,
-                elapsed_ms=elapsed,
-            )
+        store.log_run(
+            topic=topic, round_no=round_no, tool='collect_social_posts',
+            query=','.join(batch), source=social_platform if social_platform in _SOURCES else 'unknown',
+            window_start=start, window_end=end, status=status, error=report(issues),
+            fetched_count=len(posts), inserted_count=ins, duplicate_count=dup,
+            elapsed_ms=elapsed,
+        )
 
     return summary
 
@@ -298,7 +323,7 @@ def main() -> None:
     parser.add_argument('--round', type=int, default=1, help='采集轮次编号')
     parser.add_argument('--social-platform', choices=['bluesky', 'weibo'], help='同步采集的社交平台')
     parser.add_argument('--social-only', action='store_true', help='仅采集社交平台，跳过新闻')
-    parser.add_argument('--max-social-posts', type=int, default=100000, help='社媒每轮全局安全上限（Bluesky 每一天翻页到耗尽，不打每日配额）')
+    parser.add_argument('--max-social-posts', type=int, default=100000, help='社媒每批安全上限（Bluesky 每一天翻页到耗尽，不打每日配额）')
     parser.add_argument('--stats', action='store_true', help='仅查看数据库统计')
     parser.add_argument('--export-dir', type=Path, help='导出某专题 JSONL 到指定目录')
     args = parser.parse_args()

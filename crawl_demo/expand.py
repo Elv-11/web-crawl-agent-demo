@@ -35,9 +35,10 @@ from typing import Any
 from dotenv import load_dotenv
 
 from crawl_demo import quality
-from crawl_demo.chain import _llm_json
+from crawl_demo.chain import _llm_json, _utc
 from crawl_demo.events import _chunks, _doc_line
 from crawl_demo.ingest import ingest_topic
+from crawl_demo.pipeline_io import read_json, write_json
 from crawl_demo.storage import CorpusStore
 
 MAX_HOP = None               # 跳数只做标注，不做闸门（第一版放开探索，不防漂移）
@@ -52,17 +53,20 @@ EVENT_WINDOW_DAYS = (3, 14)
 STATE_DIR = Path('outputs/expand')
 LOG_DIR = Path('outputs/logs')
 PLAN_TIMEOUT = float(os.getenv('EXPAND_PLAN_TIMEOUT', '180'))
+ROUTES = {'zh': ('thepaper', 'weibo'), 'en': ('guardian', 'google_news', 'bluesky')}
+SOURCES = tuple(s for route in ROUTES.values() for s in route)
+SOCIAL = ('weibo', 'bluesky')
 
 PLAN_PROMPT = (
     '你是新闻舆情采集规划员。给定专题描述和时间窗，输出两样东西。\n'
-    '1. queries：第一轮搜索词。lang=zh 的给澎湃新闻和微博，lang=en 的给 Guardian、Google News、Bluesky，'
+    '1. queries：第一轮搜索词。按照用户指定的检索语言和来源，'
     '各 5～8 个。搜索是关键词匹配（要求词全部出现），不是语义搜索：每个搜索词 2～4 个关键词，'
-    '要覆盖专题的各个侧面（人物、事件本身、后续进展），又不能宽到召回大量无关内容（不要单独用「芯片」「AI」这类泛词）。'
+    '要覆盖专题的各个侧面（人物、事件本身、后续进展），又不能宽到召回大量无关内容（不要单独用行业泛词）。'
     '每个词附 reason（覆盖哪个侧面）。\n'
     '2. profile：规则打分用的词表，判断一段文字是否与专题相关。\n'
     '   anchors：专题核心人物/机构的各种叫法（中文、英文、繁体、昵称、股票代码）；\n'
     '   events：专题内事件和动作的关键词（中英文都要；英文词末尾加 * 表示前缀匹配，如 investigat*）；\n'
-    '   subtopics：本身就足以说明属于本专题的短语（即使不出现核心人物/机构，如「对华芯片出口管制」）。\n'
+    '   subtopics：本身就足以说明属于本专题的短语（即使不出现核心人物/机构）。\n'
     '只输出 JSON：{"queries":[{"q":"...","lang":"zh","reason":"..."}],'
     '"profile":{"anchors":[],"events":[],"subtopics":[]}}'
 )
@@ -121,7 +125,7 @@ async def _llm(system: str, user: str, tries: int = LLM_TRIES, timeout: float = 
         except Exception as exc:  # noqa: BLE001 - retry transient LLM/JSON errors
             if attempt == tries - 1:
                 raise
-            print(f'[expand] LLM retry {attempt + 1}/{tries - 1}: {type(exc).__name__}: {exc}', file=sys.stderr)
+            print(f'[expand] LLM retry {attempt + 1}/{tries - 1}: {type(exc).__name__}', file=sys.stderr)
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60.0)
     raise AssertionError
@@ -187,7 +191,7 @@ def query_window(date: str, start: str, end: str) -> tuple[str, str]:
 def hop_of(parent: str, events: dict[str, dict[str, Any]]) -> int | None:
     if parent in ('T', '', None):
         return 1
-    if parent in events:
+    if parent in events and events[parent].get('hop') is not None:
         return events[parent]['hop'] + 1
     return None
 
@@ -196,39 +200,65 @@ def round_gain(new_relevant: int, before: int) -> float | None:
     return None if before == 0 else new_relevant / before
 
 
+class CollectionIncomplete(RuntimeError):
+    """A missing source must never be interpreted as a small marginal gain."""
+
+
 class Expander:
-    def __init__(self, store: CorpusStore, topic: str, description: str, start: str, end: str) -> None:
+    # Adaptive benchmark subclasses use their own constructor and fixed budgets.
+    min_gain = MIN_GAIN
+    sources = SOURCES
+    max_rounds = MAX_ROUNDS
+
+    def __init__(self, store: CorpusStore, topic: str, description: str, start: str, end: str, *,
+                 root: Path | None = None, sources: tuple[str, ...] = SOURCES,
+                 max_rounds: int = MAX_ROUNDS, min_gain: float = MIN_GAIN,
+                 max_social_posts: int = 100000, max_articles: int = 100000) -> None:
         self.store, self.topic, self.description, self.start, self.end = store, topic, description, start, end
-        self.dir = STATE_DIR / topic
+        if not sources or set(sources) - set(SOURCES):
+            raise ValueError('invalid sources')
+        self.sources, self.max_rounds, self.min_gain = sources, max_rounds, min_gain
+        self.max_social_posts, self.max_articles = max_social_posts, max_articles
+        self.dir = (root / 'expand' if root else STATE_DIR) / topic
         self.state_path = self.dir / 'state.json'
-        self.log_path = LOG_DIR / f'expand_{topic}.jsonl'
+        self.log_path = (root / 'logs' if root else LOG_DIR) / f'expand_{topic}.jsonl'
+        self.profile_path = (root / 'profiles' if root else quality.PROFILE_DIR) / f'{topic}.json'
         if self.state_path.exists():
-            self.state = json.loads(self.state_path.read_text(encoding='utf-8'))
+            self.state = read_json(self.state_path)
+            if any(self.state.get(k) != getattr(self, k) for k in ('topic', 'description', 'start', 'end')):
+                raise ValueError('输入与已有多轮搜索状态不一致，请改用新目录')
+            if self.state['phase'] != 'plan':
+                self.profile = clean_profile(read_json(self.profile_path))
         else:
             self.state = {'topic': topic, 'description': description, 'start': start, 'end': end,
                           'round': 1, 'phase': 'plan', 'events': {}, 'used_queries': [], 'pending': [],
                           'rounds': [], 'stop': None}
 
     def save(self) -> None:
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self.state_path.write_text(json.dumps(self.state, ensure_ascii=False, indent=1), encoding='utf-8')
+        write_json(self.state_path, self.state)
 
     def log(self, record: dict[str, Any]) -> None:
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
         with self.log_path.open('a', encoding='utf-8') as fh:
             fh.write(json.dumps({'ts': time.strftime('%Y-%m-%dT%H:%M:%S'), 'topic': self.topic, **record},
                                 ensure_ascii=False) + '\n')
 
+    def routes(self) -> dict[str, list[str]]:
+        return {lang: [s for s in route if s in self.sources] for lang, route in ROUTES.items()
+                if any(s in self.sources for s in route)}
+
     async def plan(self) -> None:
-        raw = await _llm(PLAN_PROMPT, f'专题：{self.description}\n时间窗：{self.start} 至 {self.end}')
-        profile = clean_profile(raw.get('profile') or {})
-        quality.PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-        (quality.PROFILE_DIR / f'{self.topic}.json').write_text(
-            json.dumps(profile, ensure_ascii=False, indent=1), encoding='utf-8')
+        routes = self.routes()
+        raw = await _llm(PLAN_PROMPT, f'专题：{self.description}\n时间窗：{self.start} 至 {self.end}'
+                         f'\n各语言必须提供查询词：{json.dumps(routes)}', timeout=PLAN_TIMEOUT)
+        self.profile = clean_profile(raw.get('profile') or {})
         candidates = [{'q': str(q.get('q') or ''), 'lang': q.get('lang'), 'reason': q.get('reason') or '',
-                       'event': 'T', 'hop': 0} for q in raw.get('queries') or []]
+                       'event': 'T', 'hop': 0} for q in raw.get('queries') or [] if q.get('lang') in routes]
         self.state['pending'] = select_queries(candidates, set())
-        self.log({'phase': 'plan', 'profile_sizes': {k: len(v) for k, v in profile.items()},
+        if set(routes) - {q['lang'] for q in self.state['pending']}:
+            raise ValueError('搜索规划缺少已启用语言的查询词')
+        write_json(self.profile_path, self.profile)
+        self.log({'phase': 'plan', 'routes': routes, 'profile_sizes': {k: len(v) for k, v in self.profile.items()},
                   'queries': self.state['pending']})
         self.state['phase'] = 'collect'
 
@@ -238,19 +268,43 @@ class Expander:
         groups: dict[tuple[str, str, str], list[str]] = defaultdict(list)
         for q in pending:
             groups[(q['lang'], *query_window(q.get('date', ''), self.start, self.end))].append(q['q'])
-        sources = {'zh': (['thepaper'], 'weibo'), 'en': (['guardian', 'google_news'], 'bluesky')}
+        # Checkpoint each source independently. A retry must not spend other
+        # sources' quotas again or count a partial batch as a finished round.
+        finished = self.state.setdefault('collected', [])
+        failed = []
+        routes = self.routes()
         for (lang, lo, hi), queries in sorted(groups.items()):
-            t0 = time.monotonic()
-            summary = await ingest_topic(
-                self.store, topic=self.topic, queries=queries, start=lo, end=hi, sources=sources[lang][0],
-                max_articles_per_query=1000, max_comment_articles=25, max_replies_per_article=80,
-                round_no=r, social_platform=sources[lang][1], max_social_posts=100000,
-            )
-            self.log({'phase': 'collect', 'round': r, 'lang': lang, 'window': [lo, hi], 'queries': queries,
-                      'elapsed_s': round(time.monotonic() - t0), 'summary': summary})
-            print(f'[expand] round {r} {lang} [{lo[:10]}, {hi[:10]}): {len(queries)} queries, '
-                  f'news +{summary["news_inserted"]}, social +{summary["social_inserted"]}, '
-                  f'errors {len(summary["errors"])}', flush=True)
+            for source in routes[lang]:
+                batch = [source, lo, hi, queries]
+                if batch in finished:
+                    continue
+                t0 = time.monotonic()
+                social = source in SOCIAL
+                summary = await ingest_topic(
+                    self.store, topic=self.topic, queries=queries, start=lo, end=hi,
+                    sources=[] if social else [source], social_only=social,
+                    max_articles_per_query=self.max_articles, max_comment_articles=25 if source == 'thepaper' else 0,
+                    max_replies_per_article=80, round_no=r, social_platform=source if social else None,
+                    max_social_posts=self.max_social_posts, strict_collection=True,
+                )
+                self.log({'phase': 'collect', 'round': r, 'source': source, 'lang': lang,
+                          'window': [lo, hi], 'queries': queries,
+                          'elapsed_s': round(time.monotonic() - t0), 'summary': summary})
+                if summary['search_errors']:
+                    failed.append(source)
+                else:
+                    finished.append(batch)
+                    if summary['errors']:
+                        self.state.setdefault('warnings', []).append(
+                            f'round {r} {source}: {len(summary["errors"])} secondary errors')
+                self.save()
+                print(f'[expand] round {r} {source} [{lo[:10]}, {hi[:10]}): {len(queries)} queries, '
+                      f'news +{summary["news_inserted"]}, social +{summary["social_inserted"]}, '
+                      f'errors {len(summary["errors"])}', flush=True)
+        if failed:
+            self.log({'phase': 'incomplete', 'round': r, 'sources': sorted(set(failed))})
+            raise CollectionIncomplete(f'round {r}: {", ".join(sorted(set(failed)))}')
+        self.state.pop('collected')
         self.state['used_queries'] += [norm_query(q['q']) for q in pending]
         self.state['phase'] = 'score'
 
@@ -282,8 +336,8 @@ class Expander:
         self.log({'phase': 'round', **summary})
         print(f'[expand] round {r}: new relevant {relevant_now}, before {relevant_before}, gain {summary["gain"]}',
               flush=True)
-        if gain is not None and gain < MIN_GAIN:
-            self.state['stop'] = f'gain {gain:.3f} < {MIN_GAIN}'
+        if gain is not None and gain < self.min_gain:
+            self.state['stop'] = f'gain {gain:.3f} < {self.min_gain}'
         self.state['phase'] = 'discover'
         return summary
 
@@ -294,11 +348,19 @@ class Expander:
             "SELECT target_table, target_id, rel_score FROM quality_scores WHERE topic = ? AND scorer_version = ? "
             "AND label = 'keep'", (self.topic, quality.SCORER_VERSION))}
         by_day: dict[str, list[tuple[float, int, dict[str, Any]]]] = defaultdict(list)
+        lo, hi = _utc(self.start), _utc(self.end)
+
+        def in_window(value: str | None) -> bool:
+            try:
+                return bool(value) and lo <= _utc(value) < hi
+            except ValueError:
+                return False
+
         for n in self.store.conn.execute(
             'SELECT id, title, content, content_scope, published_at FROM news_articles WHERE topic = ? AND round_no = ?',
             (self.topic, r)):
             rel = scores.get(('news_articles', n['id']))
-            if rel is None:
+            if rel is None or not in_window(n['published_at']):
                 continue
             body = (n['content'] or '') if n['content_scope'] == 'full_text' else ''
             doc = {'kind': 'news', 'title': n['title'] or '', 'evidence_text': body, 'time': n['published_at'],
@@ -308,7 +370,7 @@ class Expander:
             'SELECT id, post_id, text, full_text, embed_text, post_time, reply_count, repost_count, quote_count '
             'FROM social_posts WHERE topic = ? AND round_no = ?', (self.topic, r)):
             rel = scores.get(('social_posts', p['id']))
-            if rel is None:
+            if rel is None or not in_window(p['post_time']):
                 continue
             text = (p['full_text'] or p['text'] or '') + ('\n' + p['embed_text'] if p['embed_text'] else '')
             heat = (p['reply_count'] or 0) + (p['repost_count'] or 0) + (p['quote_count'] or 0)
@@ -339,24 +401,27 @@ class Expander:
 
         async def _one(chunk: list[dict[str, Any]]) -> dict[str, Any]:
             async with sem:
-                return await _llm(system, '\n'.join(_doc_line(i, d) for i, d in enumerate(chunk)), timeout=360)
+                result = await _llm(system, '\n'.join(_doc_line(i, d) for i, d in enumerate(chunk)), timeout=360)
+                if not isinstance(result.get('events'), list):
+                    raise ValueError('missing events')
+                return result
 
         results = await asyncio.gather(*(_one(c) for c in chunks), return_exceptions=True)
         failed = sum(isinstance(res, Exception) for res in results)
-        if chunks and failed * 2 > len(chunks):
-            raise RuntimeError(f'discover: {failed}/{len(chunks)} LLM calls failed ({results[0]!r}); rerun to resume')
+        if failed:
+            self.log({'phase': 'discover_error', 'round': self.state['round'], 'failed_chunks': failed})
+            raise RuntimeError(f'discover: {failed}/{len(chunks)} LLM calls failed; rerun to resume')
         candidates = []
         for chunk, res in zip(chunks, results):
-            if isinstance(res, Exception):
-                self.log({'phase': 'discover_error', 'round': self.state['round'], 'error': repr(res)[:300]})
-                continue
             for ev in res.get('events') or []:
                 label = str(ev.get('label') or '').strip()
                 if not label:
                     continue
-                refs = [chunk[i]['ref'] for i in ev.get('docs') or [] if isinstance(i, int) and 0 <= i < len(chunk)]
-                snippet = next((_doc_line(0, chunk[i]).split('] ', 1)[-1][:200]
-                                for i in ev.get('docs') or [] if isinstance(i, int) and 0 <= i < len(chunk)), '')
+                indices = [i for i in ev.get('docs') or [] if type(i) is int and 0 <= i < len(chunk)]
+                if not indices:
+                    continue
+                refs = sorted({chunk[i]['ref'] for i in indices})
+                snippet = _doc_line(0, chunk[indices[0]]).split('] ', 1)[-1][:200]
                 queries = ev.get('queries') or {}
                 candidates.append({'label': label, 'date': str(ev.get('date') or '')[:10],
                                    'parent': str(ev.get('parent') or 'T'), 'docs': refs, 'snippet': snippet,
@@ -376,7 +441,7 @@ class Expander:
             raw = await _llm(system, '\n'.join(f"{i}|{c['date']}|{c['label']}" for i, c in enumerate(candidates)))
         except Exception as exc:  # noqa: BLE001 - never lose a round's candidates to a flaky gateway
             self.log({'phase': 'merge_fallback', 'round': self.state['round'],
-                      'candidates': len(candidates), 'error': repr(exc)[:300]})
+                      'candidates': len(candidates), 'error': type(exc).__name__})
             raw = {}
         merged, seen = [], set()
         for g in raw.get('groups') or []:
@@ -388,7 +453,11 @@ class Expander:
             dup = g.get('duplicate_of')
             group = [candidates[i] for i in members]
             if dup and str(dup) in self.state['events']:
-                self.state['events'][str(dup)]['doc_count'] += sum(len(c['docs']) for c in group)
+                existing = self.state['events'][str(dup)]
+                old_refs = set(existing.get('docs', []))
+                refs = old_refs | {d for c in group for d in c['docs']}
+                existing['doc_count'] += len(refs - old_refs)
+                existing['docs'] = sorted(refs)
                 continue
             hops = [h for h in (hop_of(c['parent'], self.state['events']) for c in group) if h is not None]
             merged.append({
@@ -433,8 +502,11 @@ class Expander:
             e['id'] = f'R{self.state["round"]}E{len(events) + 1:03d}'
             events[e['id']] = {'label': e['label'], 'date': e['date'], 'parent': e['parent'], 'hop': e['hop'],
                                'round': self.state['round'], 'doc_count': len(e['docs']), 'reason': e['reason'],
-                               'gate_reason': e['gate_reason'], 'queries': e['queries']}
-        self.state['pending'] = select_queries(round_robin(order_for_queries(passed)), set(self.state['used_queries']))
+                               'gate_reason': e['gate_reason'], 'queries': e['queries'],
+                               'docs': e['docs'], 'related': e['related']}
+        routes = self.routes()
+        candidates = [q for q in round_robin(order_for_queries(passed)) if q['lang'] in routes]
+        self.state['pending'] = select_queries(candidates, set(self.state['used_queries']))
 
     async def run(self) -> dict[str, Any]:
         while not self.state['stop']:
@@ -465,11 +537,13 @@ class Expander:
                     self.state['stop'] = 'no new event found'
                 elif not self.state['pending']:
                     self.state['stop'] = 'no unused query left'
-                elif self.state['round'] >= MAX_ROUNDS:
-                    self.state['stop'] = f'safety cap {MAX_ROUNDS} rounds'
+                elif self.state['round'] >= self.max_rounds:
+                    self.state['stop'] = f'safety cap {self.max_rounds} rounds'
                 else:
                     self.state['round'] += 1
                     self.state['phase'] = 'collect'
+            else:
+                raise ValueError('unknown search checkpoint phase')
             self.save()
         self.log({'phase': 'stop', 'round': self.state['round'], 'reason': self.state['stop']})
         self.save()
@@ -478,6 +552,7 @@ class Expander:
 
 async def _main(args: argparse.Namespace) -> None:
     load_dotenv()
+    load_dotenv('.env.social')
     with CorpusStore(args.db) as store:
         result = await Expander(store, args.topic, args.description, args.start, args.end).run()
     print(json.dumps(result, ensure_ascii=False, indent=1))

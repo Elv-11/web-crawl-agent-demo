@@ -220,7 +220,61 @@ set -a; . ./.env.social; set +a
 以下命令默认专题为 `jensen_rumor_geopolitics`；其他专题可用 `--topic` 与 `--description` 指定。
 所有输出都写入 `outputs/`（不随仓库提交）。
 
-### 1. 采集入库
+### 1. 一键运行完整 Pipeline（推荐）
+
+把专题、时间窗、数据源和分析参数写入 JSON 配置，然后使用一个独立输出目录运行：
+
+```bash
+cp pipeline.example.json my-topic.json
+# 编辑 my-topic.json；不要把密钥、Cookie 或代理地址写进 JSON
+.venv/bin/python -m crawl_demo.pipeline \
+  --config my-topic.json \
+  --output outputs/runs/my-topic
+```
+
+Pipeline 会按以下顺序执行并在每个阶段完成后写入 `run.json`：
+
+```text
+专题配置
+  → 多轮自主搜索（plan / collect / score / discover / merge / gate）
+  → 缺失正文回补 + 互动采集 + 质量重算
+  → 事件抽取与扩展事件归并
+  → 事件关系图谱
+  → 议题聚合与议题演化
+  → 实体、情感和立场
+  → JSON 结果 + 单页 HTML
+```
+
+运行目录是自包含的，不会读取其他专题的 `outputs/` 产物：
+
+```text
+outputs/runs/<run>/
+├── run.json
+├── corpus.db
+├── profiles/<topic>.json
+├── expand/<topic>/state.json
+├── logs/expand_<topic>.jsonl
+├── enrichment.json
+├── events/<topic>_catalog.json
+├── chain/<topic>.json
+├── topics/<topic>.json
+├── entities/<topic>.json
+├── sentiment/<topic>.json
+└── demo/<topic>.{json,html}
+```
+
+中断后使用完全相同的配置和输出目录续跑：
+
+```bash
+.venv/bin/python -m crawl_demo.pipeline \
+  --config my-topic.json \
+  --output outputs/runs/my-topic \
+  --resume
+```
+
+配置只允许公开的专题参数，凭证从环境文件读取。Pipeline 会同时加载 `.env` 和 `.env.social`；公开文档中的代理地址统一使用 `<proxy-host>:<port>` 占位符。搜索源失败会保留为失败状态并中断当前轮，不会被当作“没有新增”而提前收敛。微博最多翻 200 页/搜索词，Bluesky 按天翻页、每页 100 条，普通搜索上限为 100,000 条社媒帖；这些是采集保护上限，不是 Benchmark 的请求预算。
+
+### 2. 分步运行
 
 ```bash
 # 使用内置预设（新闻 + 澎湃评论 + 社媒）

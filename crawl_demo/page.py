@@ -16,8 +16,11 @@ The right panel shows detail / evidence for the selected node.
 from __future__ import annotations
 
 import argparse
+import html
 import json
 from pathlib import Path
+
+from crawl_demo.sentiment import normalize_summary
 
 TEMPLATE = r"""<!doctype html>
 <html lang="zh-CN">
@@ -124,7 +127,7 @@ th { position:sticky; top:0; background:#fafbfc; font-weight:600; }
       <div class="toolbar">
         <button id="back" class="back" style="display:none">← 返回主线</button>
         <div class="search-wrap">
-          <input id="search" type="search" placeholder="搜事件 / 人物 / 议题…" autocomplete="off">
+          <input id="search" type="search" placeholder="搜事件 / 实体 / 议题…" autocomplete="off">
           <div id="search-list"></div>
         </div>
         <div class="legend" id="legend"></div>
@@ -157,10 +160,11 @@ function showErr(msg) {
   if (b) b.style.display = 'none';
 }
 window.addEventListener('error', function (ev) {
-  showErr('页面脚本出错：' + (ev.message || '未知错误') + (ev.lineno ? '（第 ' + ev.lineno + ' 行）' : ''));
+  showErr('页面脚本出错' + (ev.lineno ? '（第 ' + ev.lineno + ' 行）' : ''));
 });
 window.addEventListener('unhandledrejection', function (ev) {
-  showErr('页面脚本出错：' + ((ev.reason && ev.reason.message) || ev.reason || '未知错误'));
+  ev.preventDefault();
+  showErr('页面任务未完成。');
 });
 function toObj(entries) {
   var o = {};
@@ -240,7 +244,7 @@ const REL_COLOR = {causes:'#c0392b', advances:'#2f6fb0', concurrent:'#8a8d94', c
 const REL_NAME = {causes:'传导', advances:'递进', concurrent:'并行', contradicts:'对撞'};
 const REL_DASH = {causes:false, advances:false, concurrent:true, contradicts:true};
 const SENT_COLOR = {'正面':'#3a9a55','负面':'#cb4a4a','中性':'#a4a8ae'};
-const STANCE_COLOR = {'支持黄仁勋':'#3a9a55','反对黄仁勋':'#cb4a4a','质疑':'#d9902f','中立':'#a4a8ae','与人物无关':'#d5d8dd'};
+const STANCE_COLOR = {'支持':'#3a9a55','反对':'#cb4a4a','质疑':'#d9902f','中立':'#a4a8ae','与目标无关':'#d5d8dd'};
 const ENT_COLOR = {'人物':'#3b6ea5', '机构':'#5b8c5a', '产品技术':'#8a6bb1', '政策文件':'#b88136'};
 const LANE_COLOR = ['#4e79a7','#f28e2b','#e15759','#76b7b2','#59a14f','#edc948','#b07aa1','#ff9da7','#9c755f','#a6a6a6','#7b8f3a','#c49c94'];
 const TIME_COLOR = '#9aa1aa';
@@ -313,14 +317,16 @@ function hideTip() { tip.style.display = 'none'; }
 
 // ---------- 头部 ----------
 function renderHead() {
-  $('#desc').textContent = (D.description || '') + `　时间窗 ${fmt(D.window[0])} → ${fmt(D.window[1])}　生成于 ${D.generated_at || ''}`;
+  const [start, end] = D.window || [];
+  const range = start || end ? `　时间窗 ${fmt(start) || '不限'} → ${fmt(end) || '不限'}` : '';
+  $('#desc').textContent = (D.description || '') + range + `　生成于 ${D.generated_at || ''}`;
   const st = D.stats || {}, rc = (CHAIN.coverage || {}).relation_counts || {};
   const l1 = TOPICS1.length, l2 = TOPICS_ALL.filter((t) => t.level === 2).length;
   const docs = (st.news_articles || {}).rows || 0, posts = (st.social_posts || {}).rows || 0, inter = (st.interactions || {}).rows || 0;
   const cards = [
     ['事件', EVENTS.length, `长尾另有 ${(D.tail || []).length} 个`],
     ['关系', EDGES.length, Object.keys(REL_NAME).map((k) => `${REL_NAME[k]} ${rc[k] || 0}`).join(' · ')],
-    ['议题', l1 || '—', l2 ? `另有 ${l2} 个二级议题` : '未生成议题层'],
+    ['议题', l1 || '—', l1 ? `另有 ${l2} 个二级议题` : '未生成议题层'],
     ['文档', docs + posts + inter, `新闻 ${docs} · 帖子 ${posts} · 互动 ${inter}`],
   ];
   const host = $('#cards'); host.innerHTML = '';
@@ -657,7 +663,12 @@ function renderDetail() {
 
 function renderMainDetail(box) {
   H('h2', {}, box, '事件演化主线');
-  H('p', {class: 'muted'}, box, `按首篇报道时间排列的 ${MAIN_EVENTS.length} 个关键事件：议题演化路径上每个一级议题取代表事件，再用报道量最高的事件补齐。`);
+  if (!MAIN_EVENTS.length) {
+    H('p', {class: 'muted'}, box, '本次暂无可展示的事件。');
+    return;
+  }
+  const selection = FLOW_PATH.length ? '优先取议题演化路径上的代表事件，再按报道量补齐' : '按报道量选取';
+  H('p', {class: 'muted'}, box, `${MAIN_EVENTS.length} 个关键事件，${selection}，按首篇报道时间排列。`);
   H('p', {}, box, '灰线只表示时间先后，不是因果；点任意事件进入它的关系邻域，看有证据的传导 / 递进 / 并行 / 对撞关系。');
   if (PILLS.length) {
     H('h3', {}, box, '主线上的关键实体（点选查看）');
@@ -705,7 +716,7 @@ function renderEventDetail(box) {
   }
   H('h3', {}, box, '这个事件的原句');
   const qs = e.quotes || [];
-  if (!qs.length) H('p', {class: 'muted'}, box, '没有定位到原句（支撑文档太短）。');
+  if (!qs.length) H('p', {class: 'muted'}, box, '暂无可展示的原句。');
   qs.slice(0, 4).forEach((q) => {
     const d = H('div', {class: 'quote'}, box);
     d.appendChild(document.createTextNode(q.text + '　'));
@@ -732,7 +743,8 @@ function renderEventDetail(box) {
 
   const sent = ((D.sentiment || {}).by_event || {})[e.id];
   H('h3', {}, box, '社媒情感与立场');
-  if (!sent) H('p', {class: 'muted'}, box, '这个事件没有抽到社媒样本。');
+  if (D.sentiment && D.sentiment.target) H('p', {class: 'muted'}, box, `分析目标：${D.sentiment.target}`);
+  if (!sent) H('p', {class: 'muted'}, box, '这个事件暂无已标注的社媒样本。');
   else {
     H('p', {class: 'muted'}, box, `样本 ${sent.n} 条`);
     box.appendChild(bar(Object.entries(sent.sentiment).map(([k, v]) => [v, SENT_COLOR[k] || '#999', k]), sent.n));
@@ -741,21 +753,24 @@ function renderEventDetail(box) {
     H('p', {class: 'muted'}, box, Object.entries(sent.stance).map(([k, v]) => `${k} ${v}`).join(' · '));
   }
 
-  H('h3', {}, box, '前后两周的热度');
-  const days = (D.heat || {}).days || [], i = days.indexOf(eventDate(e));
-  const lo = Math.max(0, i - 14), hi = Math.min(days.length, (i < 0 ? 0 : i) + 15);
+  H('h3', {}, box, '前后两周的社媒主帖热度');
+  const days = (D.heat || {}).days || [], day = dayNum(eventDate(e));
+  const series = (D.heat || {}).series || {};
+  const posts = Object.keys(series).filter((key) => key !== 'news' && !key.startsWith('inter_'));
+  const axis = days.map((date, k) => ({date, count: posts.reduce((sum, key) => sum + (series[key][k] || 0), 0)}))
+    .filter((p) => day !== null && Math.abs(dayNum(p.date) - day) <= 14);
+  const peak = Math.max(0, ...axis.map((p) => p.count));
+  if (!peak) { H('p', {class: 'muted'}, box, '暂无对应日期的社媒主帖。'); return; }
   const w = 300, h = 60, pl = 2, pr = 2, pt = 4, pb = 14;
   const sv = S('svg', {viewBox: `0 0 ${w} ${h}`, width: w, height: h}, box);
-  const s1 = (D.heat || {}).series.bluesky || [], s2 = (D.heat || {}).series.weibo || [];
-  const vals = []; for (let k = lo; k < hi; k++) vals.push((s1[k] || 0) + (s2[k] || 0));
-  const peak = Math.max(1, ...vals), bw = (w - pl - pr) / Math.max(1, vals.length) - 1;
-  vals.forEach((v, k) => {
-    const isEvent = days[lo + k] === eventDate(e);
+  const bw = (w - pl - pr) / axis.length - 1;
+  axis.forEach(({date, count: v}, k) => {
+    const isEvent = date === eventDate(e);
     S('rect', {x: pl + k * (bw + 1), y: pt + (1 - v / peak) * (h - pt - pb), width: Math.max(1, bw), height: (v / peak) * (h - pt - pb),
       fill: isEvent ? '#c0392b' : '#b9cde6'}, sv);
   });
   S('text', {x: pl, y: h - 2, 'font-size': 9.5, fill: '#878b94'}, sv,
-    i >= 0 ? `${days[lo]} → ${days[hi - 1]}（红柱是首篇报道日，峰值 ${peak} 条/天）` : '这个事件没有确定日期');
+    `${axis[0].date} → ${axis[axis.length - 1].date}（红柱是首篇报道日，峰值 ${peak} 条/天）`);
 }
 
 function renderEntityDetail(box) {
@@ -862,12 +877,11 @@ function renderNotes() {
   [
     `语料：新闻 ${(st.news_articles || {}).rows || 0}（全文 ${st.news_full_text || 0}，${st.media_sources || 0} 个媒体源，覆盖 ${st.days_news || 0} 天）｜主帖 ${(st.social_posts || {}).rows || 0}（覆盖 ${st.days_posts || 0} 天）｜互动 ${(st.interactions || {}).rows || 0}。`,
     `过滤后保留：新闻 ${(st.news_articles || {}).keep || 0} ｜主帖 ${(st.social_posts || {}).keep || 0} ｜互动 ${(st.interactions || {}).keep || 0}。`,
-    `主线 = 议题演化路径上每个一级议题取代表事件，再用报道量最高的事件补齐到 ${MAIN_LIMIT} 个；灰色连线只表示按首篇报道时间的先后，不是因果关系。`,
+    `主线包含 ${MAIN_EVENTS.length} 个关键事件；灰色连线只表示按首篇报道时间的先后，不是因果关系。`,
     `关系四类：` + Object.keys(REL_NAME).map((k) => `${REL_NAME[k]} ${rc[k] || 0}`).join(' ｜ ') + `；点事件后在邻域里看有证据的关系，规则和大模型不一致的标「分歧」。`,
-    `微博评论只拿到平台显示数的约 29%，互动量被系统性低估；Bluesky 有 8 帖撞 200 条回复上限。`,
-    `新闻里有 ${((st.news_articles || {}).rows || 0) - (st.news_full_text || 0)} 条只有摘要，不能当证据。`,
-    `长尾没采全：随机子集实验估计还有约四成事件没采到，「没出现」不等于「没发生」。`,
-    `情感和立场是社媒抽样结果，不是全量；新闻不打情感。`,
+    `数据范围受采集来源、时间窗和平台可见性限制；未采集到不代表没有发生。`,
+    `新闻里有 ${((st.news_articles || {}).rows || 0) - (st.news_full_text || 0)} 条没有全文，不能当正文证据。`,
+    D.sentiment ? `情感与立场：已标注 ${(D.sentiment.overall || {}).n || 0} 条社媒样本；新闻不打情感。` : '本次未生成情感与立场分析。',
     D.catalog ? `事件表共 ${D.catalog.event_count} 个事件${D.catalog.expand_merged ? `（已并入多轮扩展事件：合并 ${D.catalog.expand_merged.matched}、新增 ${D.catalog.expand_merged.added}）` : ''}；图谱取报道量前 ${EVENTS.length} 个。` : '',
   ].filter(Boolean).forEach((t) => H('li', {}, ul, t));
   const tail = D.tail || [], body = $('#tail-body'), q = $('#tail-q'), n = $('#tail-n');
@@ -890,8 +904,7 @@ try {
   var boot = document.getElementById('boot-message');
   if (boot) boot.style.display = 'none';
 } catch (err) {
-  showErr('页面初始化失败：' + (err && err.message ? err.message : err));
-  if (window.console) console.error(err);
+  showErr('页面初始化失败，请检查数据格式。');
 }
 </script>
 </body>
@@ -900,10 +913,12 @@ try {
 
 
 def render(data: dict) -> str:
-    title = f"{data['topic']} · 事件时序图谱"
-    return (TEMPLATE
-            .replace('__TITLE__', title)
-            .replace('__DATA__', json.dumps(data, ensure_ascii=False)))
+    if data.get('sentiment'):
+        data = {**data, 'sentiment': normalize_summary(data['sentiment'])}
+    title = html.escape(f"{data['topic']} · 事件时序图谱")
+    payload = json.dumps(data, ensure_ascii=False).replace('<', r'\u003c')
+    before, after = TEMPLATE.split('__DATA__')
+    return before.replace('__TITLE__', title) + payload + after
 
 
 def main() -> None:
@@ -914,7 +929,8 @@ def main() -> None:
     args = parser.parse_args()
     data_path = args.data or Path('outputs/demo') / f'{args.topic}.json'
     data = json.loads(data_path.read_text(encoding='utf-8'))
-    out = args.out or Path('outputs/demo') / f'{args.topic}.html'
+    out = args.out or data_path.with_suffix('.html')
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(render(data), encoding='utf-8')
     print(json.dumps({'out': str(out), 'bytes': out.stat().st_size}, ensure_ascii=False))
 

@@ -1,0 +1,37 @@
+{
+  "topic": "city_transit",
+  "description": "某城市公共交通调整及其舆论反应",
+  "start": "2026-01-01",
+  "end": "2026-02-01",
+  "sources": [
+    "thepaper",
+    "google_news",
+    "guardian",
+    "weibo",
+    "bluesky"
+  ],
+  "target": "公共交通调整",
+  "generic_terms": [
+    "公共交通",
+    "线路调整"
+  ],
+  "alias_groups": [
+    [
+      "机构",
+      "城市交通委员会",
+      [
+        "市交委",
+        "交通委"
+      ]
+    ]
+  ],
+  "max_rounds": 8,
+  "min_gain": 0.05,
+  "max_social_posts": 100000,
+  "max_articles": 100000,
+  "graph_events": 136,
+  "topic_events": 400,
+  "sentiment_total": 5000,
+  "sentiment_per_event": 20,
+  "concurrency": 4
+}

@@ -26,6 +26,7 @@ import asyncio
 import json
 import os
 import re
+import sqlite3
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -34,8 +35,9 @@ from typing import Any
 from dotenv import load_dotenv
 
 from crawl_demo import social_mcp
+from crawl_demo.benchmark_io import BudgetSpent
 from crawl_demo.quality import SCORER_VERSION, clean_text, dedup_key, info_score
-from crawl_demo.storage import CorpusStore
+from crawl_demo.storage import CorpusStore, TimeWindow
 
 TOOL = 'collect_interactions_v2'
 PAGE_MIN_VALID = 0.2
@@ -59,16 +61,25 @@ class Tracker:
     later pages are worth fetching.
     """
 
-    def __init__(self, store: CorpusStore, topic: str, platform: str) -> None:
+    def __init__(self, store: CorpusStore, topic: str, platform: str, window: TimeWindow | None = None) -> None:
+        self.window = window
         self.seen: set[str] = set()
         self.known: set[tuple[str, str]] = set()
         for r in store.conn.execute(
-            'SELECT interaction_type, interaction_id, text FROM interactions WHERE topic = ? AND platform = ?',
+            'SELECT interaction_type, interaction_id, text, post_time FROM interactions WHERE topic = ? AND platform = ?',
             (topic, platform),
         ):
+            if window and not window.timestamp(r['post_time']):
+                continue
             self.known.add((r['interaction_type'], r['interaction_id']))
             if r['interaction_type'] in ('reply', 'quote') and info_score(r['text'])[0] > 0:
                 self.seen.add(dedup_key(r['text']) or r['text'])
+
+    def eligible(self, items: list[dict]) -> list[dict]:
+        if not self.window:
+            return items
+        return [{**item, 'post_time': stamp} for item in items
+                if (stamp := self.window.timestamp(item.get('post_time')))]
 
     def fresh(self, kind: str, items: list[dict], id_key: str) -> int:
         """How many items on a page were not stored before this run."""
@@ -104,28 +115,40 @@ def _stop(page_no: int, n: int, fresh: int, valid: int, new_tok: float) -> str |
     return None
 
 
+async def _page(fetch, *args) -> dict:
+    """A failed page must not discard earlier pages or the other interaction type."""
+    try:
+        return await fetch(*args)
+    except BudgetSpent:
+        raise
+    except Exception:
+        return {'ok': False, 'status': 0}
+
+
 async def _bluesky_post(client, token: str, uri: str, tracker: Tracker) -> tuple[dict, dict]:
     payload: dict[str, list] = {'replies': [], 'quotes': []}
     info: dict[str, Any] = {}
-    thread = await social_mcp.bluesky_thread_replies(client, token, uri)
+    thread = await _page(social_mcp.bluesky_thread_replies, client, token, uri)
     if not thread['ok']:
         info['thread_error'] = thread['status']
-    payload['replies'] = thread['replies']
-    valid, _ = tracker.page([r['text'] for r in thread['replies']], set())
-    depth1 = sum(1 for r in thread['replies'] if r['depth'] == 1)
-    info.update(replies=len(thread['replies']), replies_valid=valid,
+    payload['replies'] = thread.get('replies', [])
+    valid, _ = tracker.page([r['text'] for r in tracker.eligible(payload['replies'])], set())
+    depth1 = sum(1 for r in payload['replies'] if r.get('depth', 1) == 1)
+    info.update(replies=len(payload['replies']), replies_valid=valid,
                 reply_stop='api_cap_200' if depth1 >= 200 else 'thread_complete')
     cursor, page_no, quote_tokens = None, 0, set()
     while True:
         page_no += 1
-        res = await social_mcp.bluesky_quotes_page(client, token, uri, cursor)
+        res = await _page(social_mcp.bluesky_quotes_page, client, token, uri, cursor)
         if not res['ok']:
             info['quote_stop'] = f"http_{res['status']}"
             break
         payload['quotes'].extend(res['quotes'])
-        v, nt = tracker.page([q['text'] for q in res['quotes']], quote_tokens)
+        quotes = tracker.eligible(res['quotes'])
+        v, nt = tracker.page([q['text'] for q in quotes], quote_tokens)
         info['quotes_valid'] = info.get('quotes_valid', 0) + v
-        fresh = tracker.fresh('quote', res['quotes'], 'post_id')
+        fresh = tracker.fresh('quote', quotes, 'post_id')
+        # A nonempty page outside the window can still have a useful next page.
         reason = _stop(page_no, len(res['quotes']), fresh, v, nt)
         cursor = res['cursor']
         if reason or not cursor:
@@ -142,15 +165,16 @@ async def _weibo_post(client, headers: dict, mid: str, tracker: Tracker) -> tupl
     page_no, thread_tokens = 0, set()
     while True:
         page_no += 1
-        res = await social_mcp.weibo_comments_page(client, headers, mid, max_id, max_id_type)
+        res = await _page(social_mcp.weibo_comments_page, client, headers, mid, max_id, max_id_type)
         await asyncio.sleep(WEIBO_DELAY)
         if not res['ok']:
             info['reply_stop'] = f"http_{res['status']}"
             break
         payload['replies'].extend(res['replies'])
-        v, nt = tracker.page([r['text'] for r in res['replies']], thread_tokens)
+        replies = tracker.eligible(res['replies'])
+        v, nt = tracker.page([r['text'] for r in replies], thread_tokens)
         info['replies_valid'] += v
-        fresh = tracker.fresh('reply', res['replies'], 'comment_id')
+        fresh = tracker.fresh('reply', replies, 'comment_id')
         reason = _stop(page_no, len(res['replies']), fresh, v, nt)
         if reason or not res['max_id']:
             info['reply_stop'] = reason or 'no_more'
@@ -160,17 +184,22 @@ async def _weibo_post(client, headers: dict, mid: str, tracker: Tracker) -> tupl
     page_no, quote_tokens = 0, set()
     while True:
         page_no += 1
-        res = await social_mcp.weibo_reposts_page(client, headers, mid, page_no)
+        res = await _page(social_mcp.weibo_reposts_page, client, headers, mid, page_no)
         await asyncio.sleep(WEIBO_DELAY)
         if not res['ok']:
             info['quote_stop'] = f"http_{res['status']}"
             break
         payload['quotes'].extend(res['quotes'])
         payload['reposted_by'].extend(res['reposted_by'])
-        v, nt = tracker.page([q['text'] for q in res['quotes']], quote_tokens)
+        quotes = tracker.eligible(res['quotes'])
+        v, nt = tracker.page([q['text'] for q in quotes], quote_tokens)
         info['quotes_valid'] += v
         # 转发页大多是不带字的转发，有效率按整页条数算
         fresh = tracker.fresh('repost', res['reposted_by'], 'post_id')
+        # Windowed runs discard undated reposters. On retry use the stored
+        # quote IDs to get past a page already processed before a failure.
+        if tracker.window and res['quotes'] and not tracker.fresh('quote', quotes, 'post_id'):
+            fresh = 0
         reason = _stop(page_no, len(res['reposted_by']), fresh, v, nt)
         if reason or page_no >= (res['max_page'] or 0):
             info['quote_stop'] = reason or 'no_more'
@@ -179,11 +208,21 @@ async def _weibo_post(client, headers: dict, mid: str, tracker: Tracker) -> tupl
     return payload, info
 
 
-def candidates(store: CorpusStore, topic: str, platform: str, *, include_dropped: bool = False) -> list[dict[str, Any]]:
-    done = {r['query'] for r in store.conn.execute(
-        "SELECT query FROM crawl_runs WHERE topic = ? AND tool = ? AND source = ? AND status = 'completed'",
+def candidates(store: CorpusStore, topic: str, platform: str, *, include_dropped: bool = False,
+               window: TimeWindow | None = None) -> list[dict[str, Any]]:
+    done = set()
+    for run in store.conn.execute(
+        "SELECT query, window_start, window_end FROM crawl_runs "
+        "WHERE topic = ? AND tool = ? AND source = ? AND status = 'completed'",
         (topic, TOOL, platform),
-    )}
+    ):
+        # Legacy unbounded runs cover any window, but not vice versa.
+        if run['window_start'] is None and run['window_end'] is None:
+            done.add(run['query'])
+        elif window and run['window_start'] and run['window_end']:
+            previous = TimeWindow(run['window_start'], run['window_end'])
+            if previous.start <= window.start and previous.end >= window.end:
+                done.add(run['query'])
     rows = store.conn.execute(
         'SELECT p.id, p.post_id, p.post_uri, p.post_time, p.reply_count + p.quote_count AS heat, q.rel_score '
         'FROM social_posts p JOIN quality_scores q ON q.target_table = "social_posts" AND q.target_id = p.id '
@@ -194,7 +233,10 @@ def candidates(store: CorpusStore, topic: str, platform: str, *, include_dropped
     out = []
     for r in rows:
         ref = r['post_uri'] if platform == 'bluesky' else r['post_id']
-        out.append({**dict(r), 'ref': ref, 'day': (r['post_time'] or '')[:10], 'done': ref in done})
+        stamp = window.timestamp(r['post_time']) if window else r['post_time']
+        if window and not stamp:
+            continue
+        out.append({**dict(r), 'ref': ref, 'day': (stamp or '')[:10], 'done': ref in done})
     return out
 
 
@@ -208,10 +250,17 @@ def plan(posts: list[dict[str, Any]], daily_k: int) -> tuple[list[dict], list[di
     return floor, rest
 
 
+class FailureLimit(RuntimeError):
+    pass
+
+
 class Collector:
-    def __init__(self, store: CorpusStore, topic: str, platform: str) -> None:
+    def __init__(self, store: CorpusStore, topic: str, platform: str, *, window: TimeWindow | None = None) -> None:
         self.store, self.topic, self.platform = store, topic, platform
-        self.tracker = Tracker(store, topic, platform)
+        self.window = window
+        self.tracker = Tracker(store, topic, platform, window)
+        self.stats = Counter(attempted=0, fetched=0, excluded=0, inserted=0, duplicates=0,
+                             empty=0, failed=0, partial=0, reply_errors=0, quote_errors=0, capped=0)
         self.client = None
         self.token = ''
         self.headers: dict[str, str] = {}
@@ -220,14 +269,18 @@ class Collector:
     async def __aenter__(self) -> 'Collector':
         if self.platform == 'bluesky':
             self.client = social_mcp._client(use_proxy=True)
-            self.token = await social_mcp._session(self.client) or ''
-            if not self.token:
-                raise SystemExit('Bluesky session failed: load .env.social and set HTTPS_PROXY')
+            try:
+                self.token = await social_mcp._session(self.client) or ''
+                if not self.token:
+                    raise SystemExit('Bluesky session failed: load .env.social and set HTTPS_PROXY')
+            except BaseException:
+                await self.client.aclose()
+                raise
         else:
-            self.client = social_mcp._client(use_proxy=False)
             cookie = os.getenv('WEIBO_COOKIE', '').strip()
             if not cookie:
                 raise SystemExit('set WEIBO_COOKIE')
+            self.client = social_mcp._client(use_proxy=False)
             self.headers = {'User-Agent': social_mcp.DEFAULT_UA, 'Referer': 'https://m.weibo.cn/',
                             'Cookie': cookie, 'X-Requested-With': 'XMLHttpRequest'}
         return self
@@ -243,37 +296,79 @@ class Collector:
             payload, info = await _bluesky_post(self.client, self.token, post['ref'], self.tracker)
         else:
             payload, info = await _weibo_post(self.client, self.headers, post['ref'], self.tracker)
-        failed = any(str(v).startswith('http_') for v in (info.get('reply_stop'), info.get('quote_stop')))
-        failed = failed or 'thread_error' in info
+        reply_error = 'thread_error' in info or str(info.get('reply_stop')).startswith('http_')
+        quote_error = str(info.get('quote_stop')).startswith('http_')
+        failed = reply_error or quote_error
+        capped = any(info.get(key) in ('api_cap_200', 'max_pages') for key in ('reply_stop', 'quote_stop'))
+        fetched = len(payload['replies']) + len(payload['quotes'])
+        if self.window:
+            # Never infer a reply, quote or repost time from its root post.
+            payload = {key: self.tracker.eligible(items) for key, items in payload.items()}
+        eligible = len(payload['replies']) + len(payload['quotes'])
         ins, dup = self.store.upsert_interactions(self.topic, self.platform, post['ref'], payload)
+        self.stats.update(attempted=1, fetched=fetched, excluded=fetched - eligible, inserted=ins, duplicates=dup,
+                          reply_errors=int(reply_error), quote_errors=int(quote_error), capped=int(capped))
+        if failed or capped:
+            self.stats['partial' if eligible or capped else 'failed'] += 1
+        elif not eligible:
+            self.stats['empty'] += 1
+        error = {'reply_error': reply_error, 'quote_error': quote_error} if self.window else info
         self.store.log_run(
             topic=self.topic, round_no=1, tool=TOOL, query=post['ref'], source=self.platform,
-            window_start=None, window_end=None, status='failed' if failed else 'completed',
-            fetched_count=len(payload['replies']) + len(payload['quotes']), inserted_count=ins,
+            window_start=self.window.start.isoformat() if self.window else None,
+            window_end=self.window.end.isoformat() if self.window else None,
+            status='failed' if failed else 'completed', fetched_count=fetched, inserted_count=ins,
             duplicate_count=dup, elapsed_ms=int((time.monotonic() - t0) * 1000),
-            error=json.dumps(info, ensure_ascii=False)[:300] if failed else None,
+            error=json.dumps(error, ensure_ascii=False)[:300] if failed else None,
         )
         gained = len(self.tracker.seen) - before
-        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with LOG_PATH.open('a', encoding='utf-8') as fh:
-            fh.write(json.dumps({'platform': self.platform, 'ref': post['ref'], 'phase': phase, 'day': post['day'],
-                                 'heat': post['heat'], 'rel': post['rel_score'], 'inserted': ins,
-                                 'valid_new': gained, 'failed': failed, **info}, ensure_ascii=False) + '\n')
+        if not self.window:
+            LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with LOG_PATH.open('a', encoding='utf-8') as fh:
+                fh.write(json.dumps({'platform': self.platform, 'ref': post['ref'], 'phase': phase, 'day': post['day'],
+                                     'heat': post['heat'], 'rel': post['rel_score'], 'inserted': ins,
+                                     'valid_new': gained, 'failed': failed, **info}, ensure_ascii=False) + '\n')
         self.failures = self.failures + 1 if failed else 0
         if self.failures >= 5:
-            raise RuntimeError(f'{self.platform}: 5 consecutive failed posts (rate limited?); rerun to resume')
+            raise FailureLimit(f'{self.platform}: 5 consecutive failed posts (rate limited?); rerun to resume')
         return gained
 
 
-async def run(store: CorpusStore, topic: str, platform: str, daily_k: int, batch: int, min_gain: float) -> dict:
-    posts = candidates(store, topic, platform)
+async def run(store: CorpusStore, topic: str, platform: str, daily_k: int, batch: int, min_gain: float,
+              *, window: TimeWindow | None = None) -> dict:
+    posts = candidates(store, topic, platform, window=window)
+    missing_ref = sum(not p['ref'] for p in posts)
+    if window:
+        posts = [p for p in posts if p['ref']]
     floor, rest = plan(posts, daily_k)
-    summary = {'platform': platform, 'candidates': len(posts), 'floor_posts': len(floor),
+    summary = {'platform': platform, 'candidates': len(posts), 'floor_posts': len(floor), 'missing_ref': missing_ref,
+               'done_before': sum(p['done'] for p in posts),
                'floor_done_before': sum(p['done'] for p in floor)}
-    async with Collector(store, topic, platform) as col:
+    col = Collector(store, topic, platform, window=window)
+    if window and all(p['done'] for p in posts):
+        return {**summary, **col.stats}
+    try:
+        await _run_plan(col, floor, rest, batch, min_gain, summary)
+    except (sqlite3.Error, BudgetSpent):
+        raise
+    except FailureLimit:
+        if not window:
+            raise
+        summary['topup_stop'] = 'consecutive_failures'
+    except (SystemExit, Exception) as exc:
+        if not window:
+            raise
+        # Keep counts for posts committed before a session or response failure.
+        summary['aborted'] = 'auth' if isinstance(exc, (SystemExit, PermissionError)) else 'request'
+    return {**summary, **col.stats}
+
+
+async def _run_plan(col: Collector, floor: list, rest: list, batch: int, min_gain: float, summary: dict) -> None:
+    platform = col.platform
+    async with col:
         for i, post in enumerate(p for p in floor if not p['done']):
             await col.collect(post, 'daily_floor')
-            if (i + 1) % 25 == 0:
+            if not col.window and (i + 1) % 25 == 0:
                 print(f'[{platform}] floor {i + 1}, valid comments so far {len(col.tracker.seen)}', flush=True)
         topup_posts, batches, stop = 0, [], 'candidates_exhausted'
         for start in range(0, len(rest), batch):
@@ -287,7 +382,8 @@ async def run(store: CorpusStore, topic: str, platform: str, daily_k: int, batch
             ratio = gained / base if base else 1.0
             batches.append({'batch': len(batches) + 1, 'posts': len(chunk), 'valid_new': gained,
                             'base': base, 'gain': round(ratio, 4)})
-            print(f'[{platform}] top-up batch {len(batches)}: +{gained} valid on base {base} ({ratio:.1%})', flush=True)
+            if not col.window:
+                print(f'[{platform}] top-up batch {len(batches)}: +{gained} valid on base {base} ({ratio:.1%})', flush=True)
             if all(p['done'] for p in chunk):
                 continue
             if ratio < min_gain:
@@ -295,7 +391,6 @@ async def run(store: CorpusStore, topic: str, platform: str, daily_k: int, batch
                 break
         summary.update(topup_posts=topup_posts, topup_batches=batches, topup_stop=stop,
                        valid_comments_total=len(col.tracker.seen))
-    return summary
 
 
 async def collect_for_posts(store: CorpusStore, topic: str, platform: str, refs: list[str], phase: str,

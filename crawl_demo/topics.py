@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sys
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,8 +23,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-from crawl_demo.chain import _llm, load_catalog
-from crawl_demo.storage import CorpusStore
+from crawl_demo.chain import _llm, check_topic, load_catalog
 
 OUT_DIR = Path('outputs/topics')
 PROPOSE_EVENTS = 150      # 提出一级议题时看多少个头部队列
@@ -34,11 +34,11 @@ MAX_TOPICS_PER_EVENT = 2
 PROPOSE_PROMPT = (
     '你是议题归纳器。专题：{description}\n'
     '下面是这个专题里的事件列表：编号|日期|报道量|事件名。\n'
-    '请把它们归纳成 6~12 个**一级议题**。议题是持续被讨论的话题，不是具体某一天发生的事'
-    '（例：「芯片出口管制」「董事会治理与调查」「国会听证与问责」）。\n'
+    '请依据事件内容归纳出最多 12 个一级议题，材料较少时不凑数。'
+    '议题是持续被讨论的话题，不是具体某一天发生的事。\n'
     '每个议题给：label（中文，不超过 15 字）、description（一句话说明这个议题在讨论什么）、'
-    'examples（3~6 个最能代表它的事件编号）。议题之间尽量不重叠，覆盖全部事件。\n'
-    '只输出 JSON：{{"topics":[{{"label":"...","description":"...","examples":["E0001"]}}]}}'
+    'examples（最多 6 个最能代表它的事件编号）。议题之间尽量不重叠，覆盖全部事件。\n'
+    '只输出 JSON：{{"topics":[{{"label":"...","description":"...","examples":[0]}}]}}'
 )
 ASSIGN_PROMPT = (
     '你是事件归类器。专题：{description}\n'
@@ -65,13 +65,19 @@ def _topic_lines(topics: list[dict[str, Any]]) -> str:
 
 
 async def propose(description: str, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    raw = await _llm(PROPOSE_PROMPT.format(description=description), _event_lines(events))
+    try:
+        raw = await _llm(PROPOSE_PROMPT.format(description=description), _event_lines(events))
+    except Exception:
+        raise RuntimeError('LLM 一级议题归纳失败') from None
     out = []
     for t in raw.get('topics') or []:
+        if not isinstance(t, dict):
+            continue
         label = str(t.get('label') or '').strip()
         if label:
             out.append({'label': label, 'description': str(t.get('description') or '').strip(),
-                        'examples': [str(x) for x in t.get('examples') or []]})
+                        'examples': [events[int(x)]['id'] if str(x).isdecimal() and int(x) < len(events)
+                                     else str(x) for x in t.get('examples') or []]})
     return out
 
 
@@ -95,9 +101,9 @@ async def assign(description: str, topics: list[dict[str, Any]], events: list[di
 
     chunks = [events[i:i + ASSIGN_BATCH] for i in range(0, len(events), ASSIGN_BATCH)]
     results = await asyncio.gather(*(run(c) for c in chunks), return_exceptions=True)
-    for c, res in zip(chunks, results):
+    for i, res in enumerate(results):
         if isinstance(res, Exception):
-            print(f'[topics] assign batch failed: {type(res).__name__}: {res}')
+            print(f'[topics] assign batch {i} failed', file=sys.stderr)
     return dict(out)
 
 
@@ -122,9 +128,11 @@ async def split(description: str, parent: dict[str, Any], events: list[dict[str,
     return [s for s in subs if s['events']]
 
 
-async def build(topic: str, description: str, limit: int, *, catalog: dict | None = None) -> dict[str, Any]:
+async def build(topic: str, description: str, limit: int, *, catalog: dict | None = None,
+                chain: dict | None = None) -> dict[str, Any]:
     if catalog is None:
         catalog = load_catalog(topic)
+    check_topic(topic, catalog, chain)
     events = sorted(catalog['events'], key=lambda e: -e['doc_count'])[:limit]
     head = events[:PROPOSE_EVENTS]
     proposed = await propose(description, head) if head else []
@@ -135,13 +143,16 @@ async def build(topic: str, description: str, limit: int, *, catalog: dict | Non
         t['events'] = [eid for eid, ts in mapping.items() if t['id'] in ts]
     proposed = [t for t in proposed if t['events']]
     children = await asyncio.gather(*(split(description, t, [e for e in events if e['id'] in t['events']])
-                                      for t in proposed))
+                                      for t in proposed), return_exceptions=True)
     topics = list(proposed)
-    for subs in children:
+    for i, subs in enumerate(children):
+        if isinstance(subs, Exception):
+            print(f'[topics] split batch {i} failed', file=sys.stderr)
+            continue
         topics.extend(subs)
     for t in topics:
         t['children'] = [s['id'] for s in topics if s.get('parent') == t['id']]
-    return {
+    result = {
         'topic': topic,
         'generated_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         'event_count': len(events),
@@ -149,6 +160,10 @@ async def build(topic: str, description: str, limit: int, *, catalog: dict | Non
         'event_topic': {e['id']: mapping.get(e['id'], []) for e in events},
         'unassigned': [e['id'] for e in events if not mapping.get(e['id'])],
     }
+    if chain is not None:
+        result['topic_edges'] = topic_edges(result, chain)
+        result['flow'] = topic_flow(result, chain, catalog)
+    return result
 
 
 def topic_edges(result: dict[str, Any], chain: dict[str, Any]) -> list[dict[str, Any]]:
@@ -271,7 +286,7 @@ def main() -> None:
                       'events': result['event_count'], 'unassigned': len(result['unassigned']),
                       'topic_edges': len(result.get('topic_edges', [])),
                       'flow_nodes': len(result.get('flow', {}).get('nodes', [])),
-                      'flow_path': result.get('flow', {}).get('path_labels', [])}, ensure_ascii=False, indent=1))
+                      'flow_length': len(result.get('flow', {}).get('path', []))}, ensure_ascii=False, indent=1))
 
 
 if __name__ == '__main__':
