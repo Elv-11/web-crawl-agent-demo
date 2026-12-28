@@ -54,6 +54,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         cfg = self.config()
         catalog = {
             'topic': cfg.topic,
+            'extractor_version': 'fixture',
             'events': [{
                 'id': 'E1',
                 'label': 'Fixture event',
@@ -106,12 +107,30 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual(report['status'], 'complete')
                 self.assertEqual(report['done'], list(pipeline.STAGES))
+                page = pipeline.paths(root, cfg.topic)['issues']
+                html = page.read_text(encoding='utf-8')
+                self.assertIn('"title":"fixture description"', html)
+                self.assertIn('"start":"2026-01-01T00:00:00Z"', html)
+                self.assertIn('id="eventRail"', html)
+                self.assertNotIn('/*CASE_DATA*/', html)
+                self.assertEqual(report['summary']['timeline_events'], 1)
                 self.assertTrue((root / 'run.json').is_file())
                 self.assertTrue((root / 'corpus.db').is_file())
 
                 resumed = await pipeline.run(cfg, root, resume=True)
                 self.assertEqual(resumed['status'], 'complete')
                 self.assertEqual(resumed['done'], list(pipeline.STAGES))
+
+                # A completed run from before the issues stage only needs offline rendering.
+                resumed['done'].remove('issues')
+                resumed['stage'] = 'demo'
+                pipeline.write_json(root / 'run.json', resumed)
+                page.unlink()
+                with patch.object(pipeline, 'render', side_effect=AssertionError), \
+                        patch.object(pipeline, 'check_environment', side_effect=AssertionError):
+                    upgraded = await pipeline.run(cfg, root, resume=True)
+                self.assertEqual(upgraded['done'], list(pipeline.STAGES))
+                self.assertEqual(page.read_text(encoding='utf-8'), html)
 
     def test_config_rejects_secrets_and_bad_topic(self):
         with self.assertRaises(Exception):

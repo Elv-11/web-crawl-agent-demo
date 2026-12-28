@@ -12,7 +12,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from crawl_demo import chain, demo, entities, events, expand, page, sentiment, topics
+from crawl_demo import chain, demo, entities, events, expand, issue_case, page, sentiment, topics
 from crawl_demo.enrichment import enrich
 from crawl_demo.pipeline_io import read_json, write_json, write_text
 from crawl_demo.storage import CorpusStore
@@ -31,6 +31,7 @@ STAGES = (
     'entities',
     'sentiment',
     'demo',
+    'issues',
 )
 
 
@@ -91,6 +92,7 @@ def paths(root: Path, topic: str) -> dict[str, Path]:
         'catalog': root / 'events' / f'{topic}_catalog.json',
         **{name: root / name / f'{topic}.json' for name in ('chain', 'topics', 'entities', 'sentiment', 'demo')},
         'html': root / 'demo' / f'{topic}.html',
+        'issues': root / 'demo' / f'{topic}_issues.html',
     }
 
 
@@ -182,13 +184,14 @@ async def run(cfg: Config, root: Path, *, resume: bool = False) -> dict:
         for name in report['done']:
             if not files[name].is_file():
                 raise PipelineError(f'缺少已完成阶段的产物：{name}')
-        if report['status'] in ('complete', 'complete_with_warnings'):
+        if report['status'] in ('complete', 'complete_with_warnings') and 'issues' in report['done']:
             return report
     else:
         if root.exists() and any(root.iterdir()):
             raise PipelineError('输出目录非空，请用 --resume 或指定新的 --output')
         report = {'mode': 'live', 'config': config, 'done': [], 'warnings': []}
-    check_environment(cfg, need_sources='enrich' not in report['done'])
+    if 'sentiment' not in report['done']:
+        check_environment(cfg, need_sources='enrich' not in report['done'])
     root.mkdir(parents=True, exist_ok=True)
 
     def begin(stage: str) -> None:
@@ -257,10 +260,14 @@ async def run(cfg: Config, root: Path, *, resume: bool = False) -> dict:
                 if opinions['method']['unparsed']:
                     report['warnings'].append(f"未打标的社媒材料：{opinions['method']['unparsed']}")
                 finish('sentiment', opinions)
-        begin('demo')
-        render(cfg, root, db)
+        if 'demo' not in done:
+            begin('demo')
+            render(cfg, root, db)
+            finish('demo')
         report['summary'] = summary(catalog, graph, *(read_json(files[k]) for k in ('topics', 'entities', 'sentiment')))
-        report['done'] = [stage for stage in STAGES]
+        begin('issues')
+        report['summary'].update(issue_case.render_pipeline(cfg, root, db, files))
+        report['done'] = list(STAGES)
         report['status'] = 'complete_with_warnings' if report['warnings'] else 'complete'
         write_json(manifest, report)
         return report

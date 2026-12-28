@@ -41,6 +41,13 @@ class GenericAnalysisTests(unittest.IsolatedAsyncioTestCase):
             return demo.build(self.topic, self.store, '2024-04-01', '2024-04-03', self.desc, 10,
                               catalog=self.catalog, **kwargs)
 
+    def test_heat_uses_utc_day_before_window_filter(self):
+        self.store.conn.execute("UPDATE social_posts SET platform='weibo', post_time='2024-04-02T01:00:00+08:00'")
+        result = demo.heat(self.store, self.topic, '2024-04-01', '2024-04-02')
+        self.assertEqual(result['days'], ['2024-04-01'])
+        self.assertEqual(result['series']['weibo'], [1])
+        self.assertEqual(demo.heat(self.store, self.topic, '2024-04-02', '2024-04-03')['totals']['weibo'], 0)
+
     async def test_in_memory_pipeline_and_target(self):
         original = deepcopy(self.catalog)
         graph = (await chain.build_chain(self.store, self.topic, catalog=self.catalog,

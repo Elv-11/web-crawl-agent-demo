@@ -1,0 +1,890 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>议题演化分析</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#162f36;background:#f8faf9;font:15px/1.6 system-ui,"PingFang SC",sans-serif;--green:#007567;--rule:#d4dfde;--dim:#536c73}
+header{background:white;border-bottom:1px solid var(--rule)}nav,main,footer{width:min(94%,1420px);margin:auto}
+nav,.row,.line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}nav{min-height:65px;padding:10px 0}
+nav strong{margin-right:auto;font-size:17px}nav strong:before{content:"";display:inline-block;height:16px;border-left:6px solid var(--green);margin-right:9px;vertical-align:-1px}
+main{min-height:70vh}footer{padding:20px 0 40px;color:var(--dim);font-size:13px}
+button,input,select{font:inherit;color:inherit;background:none;border:0;padding:6px 9px;max-width:100%}
+button,a,summary,select{cursor:pointer}button{border-radius:5px;transition:background .16s;overflow-wrap:anywhere}
+input,select{border:1px solid var(--rule);border-radius:5px;background:white}input{min-width:0;width:225px}
+button:hover,summary:hover,.chip:hover{background:#d9f0ea;color:#005449}button:focus-visible,a:focus-visible{outline:3px solid #cb8133}
+button.active{background:var(--green);color:white}a,.green{color:var(--green)}
+h1,h2,h3,p{margin:0}h1{font-size:28px;line-height:1.35}h2{font-size:19px}h3{font-size:16px}
+.line{justify-content:space-between}.head{padding:32px 0 22px}.head p{margin-top:8px}
+.dim,small,p{color:var(--dim)}small,.chip{font-size:13px}.chip{padding:3px 8px;background:#e9f1f0;color:#22585a}
+section,footer,article{border-top:1px solid var(--rule)}section{padding:22px 0}section>.line:first-child{margin-bottom:16px}
+.overview .head{padding:20px 0 16px}
+.overview section{padding:16px 0}
+.flow{display:grid;--gap:54px;grid-template-rows:1fr auto 1fr;overflow-x:auto;padding:5px 4px 10px}
+.step{grid-row:1/4;display:grid;grid-template-rows:subgrid;grid-template-columns:minmax(0,1fr)}
+.trunk,.edge{grid-row:2;position:relative}
+.node{width:100%;height:100%;background:white;border:1px solid #c8d9d6;border-top:3px solid var(--green);padding:12px;text-align:left;box-shadow:0 3px 8px #112d3410;display:flex;flex-direction:column;gap:5px}
+.node b{font-size:16px;line-height:1.45;margin-bottom:auto}
+.node small,.twig small{font-size:12px;font-variant-numeric:tabular-nums}
+.node:hover,.twig [data-action=topic]:hover{border-color:var(--green)}
+.edge,.twig [data-action=edge]{padding:0;align-self:center;font-size:13px;color:var(--green);font-weight:600;line-height:1.25}
+.edge{height:48px;padding-bottom:20px}
+.edge:before{content:"";position:absolute;top:31px;left:0;right:5px;border-top:2px solid}
+.edge:after{content:"";position:absolute;top:27px;right:0;border-left:8px solid;border-block:5px solid transparent}
+.entity{border:1px solid #cbd5e9;background:#f1f4fc;color:#395483;border-radius:24px;font-size:13px;padding:4px 12px}
+.trunk .entity{position:absolute;right:7%;top:calc(100% + 10px);width:max-content;padding:2px 9px;font-size:12px;z-index:1}
+.trunk .entity:before{content:"";position:absolute;left:50%;bottom:100%;height:11px;border-left:1px solid #94a7bf}
+.trunk:last-child .entity{right:50%;transform:translateX(50%)}
+.fork{display:flex;position:relative;--wire:84px}
+.fork.up{grid-row:1;align-self:end;padding-bottom:var(--wire)}
+.fork.down{grid-row:3;align-self:start;padding-top:var(--wire)}
+.twig{flex:1;min-width:0;display:flex;justify-content:center}
+.twig [data-action=topic]{width:calc(100% - 8px);max-width:224px;background:#eff6f4;border:1px solid #c8ded6;padding:8px 4px;font-size:14px;font-weight:600;text-wrap:balance}
+.twig [data-action=topic]:hover{background:#d9f0ea}
+.twig small{display:flex;flex-wrap:wrap;justify-content:center;gap:0 10px;font-weight:400;margin-top:3px}
+.fork svg{position:absolute;left:0;width:100%;height:var(--wire);pointer-events:none}
+.fork.up svg{bottom:0;transform:scaleY(-1)}
+.fork.down svg{top:0}
+.twig path{stroke:#518a80;stroke-width:1.5;fill:none;vector-effect:non-scaling-stroke}
+.twig [data-action=edge]{position:absolute;left:var(--leaf);transform:translateX(-50%);padding:3px 6px;background:#f8faf9}
+.up [data-action=edge]{bottom:51px}
+.down [data-action=edge]{top:51px}
+.twig [data-action=edge]:hover{background:#d9f0ea}
+.twig[data-dir]:after{content:"";position:absolute;left:var(--leaf);transform:translateX(-50%);border-inline:5px solid transparent}
+.up [data-dir=out]:after{bottom:76px;border-bottom:8px solid var(--green)}
+.down [data-dir=out]:after{top:76px;border-top:8px solid var(--green)}
+.up [data-dir=in]:after{bottom:0;left:var(--port);border-top:8px solid var(--green)}
+.down [data-dir=in]:after{top:0;left:var(--port);border-bottom:8px solid var(--green)}
+.grid,.cols{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 26px}
+.cols{grid-template-columns:repeat(2,minmax(0,1fr));gap:32px}
+.item{width:100%;text-align:left;padding:12px 0;border-top:1px solid var(--rule);border-radius:0}
+dialog{width:min(94%,760px);background:white;color:inherit;padding:0 24px 26px;border:0;border-radius:8px;max-height:88vh;overflow-wrap:anywhere}
+dialog::backdrop{background:#112e3690}dialog>.line{position:sticky;top:0;background:white;z-index:1;padding:15px 0;border-bottom:1px solid var(--rule);margin-bottom:14px}
+dialog h2{flex:1}dialog article,article{padding:14px 0}dialog p,blockquote{margin:10px 0;white-space:pre-wrap}
+blockquote{background:#eff7f5;border-left:3px solid var(--green);padding:12px}summary{padding:8px 0}
+.body{white-space:pre-wrap;overflow-wrap:anywhere}.clip{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.plot{position:relative;background:#fff;margin-top:15px;border-bottom:1px solid var(--rule)}
+.plot svg{width:100%;display:block;height:175px}
+.chart{background:white;padding:10px 23px 32px 58px;border:1px solid var(--rule);border-radius:6px;position:relative;font-variant-numeric:tabular-nums}
+.axisUnit{position:absolute;top:10px;left:8px;font-size:12px;color:var(--dim)}
+.chart .plot{height:194px;margin-top:0;border-left:1px solid var(--rule)}
+.chart .plot svg{height:100%;overflow:visible;position:relative}
+.tick{position:absolute;left:0;right:0;border-top:1px dashed #d8e3e1}
+.tick span{position:absolute;right:calc(100% + 8px);top:0;transform:translateY(-50%);color:var(--dim);font-size:12px}
+.xtick{position:absolute;top:calc(100% + 6px);transform:translateX(-50%);font-size:12px;color:var(--dim);white-space:nowrap}
+.xtick.first{transform:none;z-index:1;background:#f8faf9;padding-right:5px}
+.hits{position:absolute;inset:0}
+.hits button{position:absolute;top:0;bottom:0;padding:0;border-radius:0}
+.hits button:first-child{margin-left:-8px}
+.hits button:last-child{margin-right:-8px}
+.hits button:is(:hover,:focus-visible,.selected){background:#147e681f;box-shadow:inset 1px 0 var(--green)}
+.skip{position:absolute;top:0;bottom:0;left:0;background:repeating-linear-gradient(135deg,#eef3f2 0 6px,#f8faf9 6px 12px);pointer-events:none}
+.skiptag{position:absolute;top:5px;left:50%;transform:translateX(-50%);font-size:10px;letter-spacing:3px;color:#5f7d76;writing-mode:vertical-rl}
+.brk{position:absolute;bottom:-1px;transform:translateX(-50%);width:15px;height:24px;pointer-events:none}
+.brk svg{width:100%;height:100%;stroke:#5f7d76;stroke-width:1.6;fill:none}
+.marks{position:relative;min-height:30px}
+.mark{position:absolute;display:flex;align-items:center;background:#eef5f3;font-size:13px;height:28px;line-height:20px;padding:4px 7px;white-space:nowrap;text-align:left;z-index:1}
+.mark span{overflow:hidden;text-overflow:ellipsis}.mark strong{margin-left:auto;padding-left:4px;font-size:12px}
+.mark b{font-size:12px;margin-right:5px;color:var(--green)}
+.mark.active b{color:white}
+.overview .mark{height:44px;line-height:18px;white-space:normal}
+.overview .mark b{flex:none}
+.overview .mark span{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.overview .guide{bottom:var(--level)}
+.overview .guide:before{top:auto;bottom:-4px;z-index:1;background:var(--green);box-shadow:0 0 0 2px white}
+.overview .guide.selected:before{background:#c15d25;transform:scale(1.6)}
+@media(max-width:720px){
+ .overview .marks{height:auto!important;padding-bottom:16px}
+ .overview .marks .leaders{display:none}
+ .overview .axisUnit{top:auto;bottom:214px;left:5px;width:34px;text-align:center;line-height:16px}
+ .overview .mark{position:static;width:100%!important;height:auto;min-height:34px;border-radius:0;border-bottom:1px solid white}
+ .overview .mark span{display:block}
+}
+.guide{position:absolute;top:-10px;bottom:0;border-left:1px dashed #77968e;pointer-events:none}
+.guide:before{content:"";position:absolute;top:8px;left:-4px;border-radius:50%;width:7px;height:7px;background:#507c70}
+.guide.selected{border-color:var(--green);border-width:2px}
+.chart .leaders{width:100%;position:absolute;inset:0;height:100%;pointer-events:none}
+.legend button[aria-pressed=false]{color:#6e817e;text-decoration:line-through}
+.legend button[aria-pressed=false] i{opacity:.3}
+#hover{font-size:13px;line-height:20px;height:40px;position:relative;color:var(--dim);z-index:2;pointer-events:none}
+#hover span{display:block;background:#f8faf9}
+.eventChoice{display:block;text-align:left;width:100%;margin:6px 0}
+@media(max-width:720px){.chart{padding-left:44px;padding-right:20px}.axisUnit{left:3px;font-size:11px}.mark{font-size:12px}.tick span,.xtick{font-size:11px}.chart .plot{height:162px}#hover{height:60px}.legend button{padding:5px}}
+.bar{display:grid;grid-template-columns:66px minmax(0,1fr) 85px;align-items:center;width:100%;text-align:left;font-size:14px}
+.bar i{height:9px;border-radius:2px}.bar span{text-align:right;font-variant-numeric:tabular-nums}
+.bar.on{outline:1px solid var(--green)}.legend{font-size:13px}.legend i{display:inline-block;width:10px;height:10px;margin-right:5px}
+.tabs{margin:12px 0}.tabs b{font-size:14px;white-space:nowrap}
+@media(max-width:1150px){.flow{--gap:39px}.node{padding:9px}.node b{font-size:15px}}
+@media(max-width:960px){
+ .grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:720px){nav,main,footer{width:92%}nav strong{width:100%}nav{gap:3px}nav input{width:150px;font-size:14px}nav button{font-size:13px;padding:6px}
+.cols,.grid{grid-template-columns:1fr;gap:12px}h1{font-size:23px}.head{padding:20px 0 14px}.node{gap:2px}.row{gap:6px}.plot svg{height:135px}dialog{padding:0 14px 18px}section{padding:16px 0}}
+.bridge{border-left:2px solid #c15d25;padding:0 8px;margin:10px 0}
+.bridge button{color:#984414;text-align:left}.bridge p{font-size:14px}
+#explorer{font-variant-numeric:tabular-nums}
+.tools{border-top:1px solid var(--rule);padding:14px 0;font-size:14px}
+#period,#timeActions{font-size:14px;gap:8px}
+#explorer [data-action=fullView]{color:#fff;background:var(--green);padding:5px 12px;font-weight:600}
+#explorer [data-action=fullView]:hover{background:#005449}
+#explorer .hits{touch-action:pan-y;user-select:none;cursor:crosshair}
+#explorer .hits button{cursor:crosshair}
+.brush,.eventBand{position:absolute;inset-block:0;pointer-events:none;background:#2b77bf22;border-inline:1px solid #5587b7}
+.eventBand{background:#c15d2512;border-color:#c15d2580;min-width:3px}
+#months{display:flex;margin:10px 0;border-bottom:1px solid var(--rule)}
+#months button{display:flex;gap:8px;align-items:baseline;justify-content:center;border-radius:0;border-bottom:3px solid transparent;padding:8px 18px;font-size:14px}
+#months button[aria-pressed=true]{background:#e5f3ef;border-color:var(--green);color:#005449}
+#months button:disabled{cursor:default;color:var(--dim);background:none}
+.monthBand{position:absolute;top:0;bottom:0;background:#00756712;border-inline:1px solid #00756766;pointer-events:none}
+#eventRail{margin-top:34px;position:relative;border-top:1px solid var(--rule);padding-top:8px}
+#eventRail .railHead{display:flex;align-items:center;gap:12px;font-size:14px}
+#eventRail .railScale{margin-left:auto;display:flex;align-items:center;gap:5px;white-space:nowrap;font-size:12px}
+.railScale i{width:6px;height:6px;background:#236579;border-radius:50%}
+.railScale i+i{width:10px;height:10px}.railScale i:last-child{width:15px;height:15px}
+#railNote{overflow-wrap:anywhere}
+#railTrack{position:relative;height:60px}
+#railTrack:before{content:"";position:absolute;top:19px;left:0;right:0;border-top:1px solid #8aafb4}
+.railPoint{position:absolute;transform:translateX(-50%);width:28px;height:38px;padding:0;color:#236579;display:grid;place-items:center}
+.railPoint:before{content:"";width:var(--dot);height:var(--dot);border-radius:50%;background:currentColor;box-shadow:0 0 0 2px white}
+.railPoint b{position:absolute;top:36px;white-space:nowrap;font-size:13px;font-weight:500}
+.railPoint:is(:hover,:focus-visible,[aria-pressed=true]){color:#b44b19;background:transparent}
+.railPoint:is(:hover,:focus-visible,[aria-pressed=true]):before{box-shadow:0 0 0 3px #fce6d9}
+#heat .hits .railDay{background:#c15d2524}
+#heat .chart:has(#eventRail){padding-bottom:8px}
+#eventFocus{color:#ab481a;padding-top:8px;font-size:14px}
+#chronology{padding-bottom:18px}
+#eventList{margin-top:12px;max-height:465px;overflow:auto;background:white;border-block:1px solid var(--rule);padding:0 18px}
+.dateGroup{border-left:1px solid #bfd5d0;padding:12px 0 14px 18px;position:relative}
+.dateGroup:before{content:"";position:absolute;left:-4px;top:24px;width:7px;height:7px;background:var(--green);border-radius:50%}
+.dateTitle{color:var(--green);font-weight:650;padding:3px 0}
+.entry{display:grid;grid-template-columns:1fr auto auto;align-items:center;gap:12px;border-bottom:1px solid #eef2f0;font-size:14px}
+.entry>button:first-child{text-align:left;padding:8px 0}
+.entry>button:disabled{cursor:default}
+#eventList summary{font-size:13px;color:#256577}
+@media(max-width:720px){
+ #explorer .axisUnit{top:8px;bottom:auto}
+ #eventRail .railHead{flex-wrap:wrap;gap:2px}
+ #railNote{width:100%;order:1;font-size:12px;line-height:17px;min-height:34px}
+ #months button{flex:1;display:block;padding:7px 0}
+ #months small{display:block;font-size:12px}
+ #explorer .tools .row{gap:5px;width:100%}
+ #explorer .tools select{width:48%}#eventSearch{width:100%}
+ #eventList{padding:0 7px}.dateGroup{padding-left:10px}
+ .entry{grid-template-columns:1fr auto;gap:0 6px;padding-bottom:6px}
+ .entry .chip{grid-area:1/2/3/3}.entry small{font-size:12px}
+}
+</style>
+<header><nav><strong>议题演化分析</strong><input type="search" id="search" aria-label="搜索议题、人物、材料" placeholder="搜索议题、人物、材料"><button data-action="search">搜索</button><button data-action="log">搜索回放</button><button data-action="about">数据说明</button></nav></header>
+<main></main>
+<footer></footer>
+<dialog><div class="line"><h2></h2><button data-action="close" title="关闭" aria-label="关闭">×</button></div><div id="content"></div></dialog>
+<script type="application/json" id="data">/*CASE_DATA*/</script>
+<script>
+'use strict';
+const $=s=>document.querySelector(s), main=$('main'), modal=$('dialog');
+const D=JSON.parse($('#data').textContent), T=D.topics, docs=D.docs, ids=Object.keys(D.targets);
+$('#data').remove();
+const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const btn=(a,v,text,cls='')=>`<button class="${cls}" title="${esc(({next:'下一页',prev:'上一页',edge:'查看关联依据'})[a]||text)}" data-action="${a}" data-value="${esc(v)}">${esc(text)}</button>`;
+const fmt=n=>(n??0).toLocaleString('zh-CN'), join=items=>items.join('');
+const kinds={advances:'递进',causes:'传导',concurrent:'并行',contradicts:'对撞'};
+const platforms={weibo:'微博',bluesky:'Bluesky',news:'新闻'};
+const firstDay=Date.parse(D.start.slice(0,10));
+const days=Array.from({length:Math.ceil((Date.parse(D.end)-firstDay)/86400000)},(_,i)=>new Date(firstDay+i*86400000).toISOString().slice(0,10));
+const windowLabel=`${days[0]} 至 ${days.at(-1)}`;
+document.title=$('nav strong').textContent=D.title+' · 议题演化分析';
+$('footer').textContent=windowLabel+' · UTC';
+const records=Object.keys(docs).filter(r=>!r.startsWith('comment:')&&docs[r].tags.length).sort((a,b)=>docs[b].day.localeCompare(docs[a].day));
+const news=r=>r.startsWith('news:'), source=r=>news(r)?'news':docs[r].source;
+const groups=Object.fromEntries(ids.map(t=>[t,records.filter(r=>docs[r].tags.includes(t))]));
+const tally=refs=>{const n=refs.filter(news).length;return `新闻 ${fmt(n)}　主帖 ${fmt(refs.length-n)}`};
+function series(refs,dates=days){
+ const c={};for(const r of refs){const day=docs[r].day;c[day]=(c[day]||0)+1}
+ return dates.map(d=>c[d]||0);
+}
+function line(arr,max,color,area=false){
+ const points=arr.map((v,i)=>`${1000*position(i,arr.length)},${100-100*v/(max||1)}`).join(' ');
+ if(arr.length===1)return `<line x1="499" x2="501" y1="${100-100*arr[0]/(max||1)}" y2="${100-100*arr[0]/(max||1)}" stroke="${color}" stroke-width="5" stroke-linecap="round" vector-effect="non-scaling-stroke"/>`;
+ const fill=area?`<defs><linearGradient id="wash" x2="0" y2="1"><stop stop-color="${color}" stop-opacity=".21"/><stop offset="1" stop-color="${color}" stop-opacity=".02"/></linearGradient></defs>
+ <polygon fill="url(#wash)" points="0,100 ${points} 1000,100"/>`:'';
+ return fill+`<polyline fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke" points="${points}"/>`;
+}
+function pop(title,html){
+ $('dialog h2').textContent=title;$('#content').innerHTML=html;
+ if(!modal.open)modal.showModal();modal.scrollTop=0;
+}
+const topicBtn=t=>btn('topic',t,T[t].label,'chip');
+function relationName(pair){
+ const edge=D.links[pair]?.find(e=>e.directed&&!e.conflict&&e.quotes.some(([r])=>D.support[pair]?.[0]===r));
+ return kinds[edge?.kind]||'关联';
+}
+function fork(t,children,side){
+ if(!children.length)return '';
+ const directions=children.map(([,b])=>relationName(b.pair)==='关联'?'none':b.pair.startsWith(t+':')?'out':'in');
+ // Shared stems are unambiguous only for branches pointing the same way.
+ const shared=new Set(directions).size===1;
+ return `<div class="fork ${side}">${join(children.map(([id,b],i)=>{
+  const [a,z]=b.pair.split(':'),kind=relationName(b.pair);
+  const leaf=100*(i+.5)/children.length,port=shared?50:50+(leaf-50)*.36;
+  const tip=esc(`${T[a].label} ${kind==='关联'?'·':kind+' →'} ${T[z].label} · 查看关联依据`);
+  const n=groups[id].filter(news).length;
+  return `<div class="twig" data-dir="${directions[i]}" style="--leaf:${leaf}%;--port:${port}%">
+   <svg viewBox="0 0 100 84" preserveAspectRatio="none" aria-hidden="true"><path d="M${port} 0 V42 H${leaf} V84"/></svg>
+   <button data-action="edge" data-value="${b.pair}" title="${tip}" aria-label="${tip}">${kind}</button>
+   <button data-action="topic" data-value="${id}">${esc(T[id].label)}<small><span>新闻 ${fmt(n)}</span><span>主帖 ${fmt(groups[id].length-n)}</span></small></button></div>`;
+ }))}</div>`;
+}
+function bridgeFeed(){
+ const pairs=Object.keys(D.bridges).filter(k=>D.bridges[k].length);
+ if(!pairs.length)return '';
+ return `<section><h2>桥接帖 · ${pairs.length} 组议题</h2><div class="grid">${join(pairs.slice(0,3).map(k=>{
+  const [a,b]=k.split(':'),[r,,why]=D.bridges[k][0];
+  return `<div class="bridge">${topicBtn(a)} → ${btn('doc',r,`${docs[r].day.slice(5)} · ${platforms[docs[r].source]}原帖`)} → ${topicBtn(b)}<p>${esc(why)}</p></div>`;
+ }))}</div><details><summary>全部桥接关系</summary>${join(pairs.map(k=>btn('edge',k,k.split(':').map(t=>T[t].label).join(' → '))))}</details></section>`;
+}
+function overview(){
+ const used=new Set(),columns=[];
+ const flow=D.path.map((t,i)=>{
+  const branches=Object.entries(D.branches).filter(([,b])=>b.parent===t);
+  const split=Math.ceil(branches.length/2),col=2*i+1;
+  columns.push(split>1?`minmax(${split*136}px,${split*.8}fr)`:'minmax(174px,1fr)');
+  const entity=D.entities.filter(x=>!used.has(x.id)&&['人物','机构'].includes(x.type))
+   .map(x=>[x,x.events.filter(e=>T[t].events.includes(e)).length]).sort((a,b)=>b[1]-a[1])[0];
+  let child='';
+  if(entity?.[1]){const x=entity[0];used.add(x.id);child=btn('entity',x.id,x.name,'entity')}
+  const pair=t+':'+D.path[i+1];
+  return `<div class="step" style="grid-column:${col}">
+  ${fork(t,branches.slice(0,split),'up')}
+  <div class="trunk"><button class="node" data-action="topic" data-value="${t}">
+  <small class="green">${String(i+1).padStart(2,'0')} / ${i?'关联议题':'主干起点'}</small><b>${esc(T[t].label)}</b>
+  <small>${tally(groups[t])}</small></button>${child}</div>
+  ${fork(t,branches.slice(split),'down')}</div>`+
+  (i+1<D.path.length?`<button class="edge" style="grid-column:${col+1}"
+   data-action="edge" data-value="${pair}" title="查看关联依据">${relationName(pair)}</button>`:'');
+ });
+ main.innerHTML=` <div class="head line"><div><h1>议题传导链</h1><p>采集窗口 ${windowLabel}　·　${ids.length} 个一级议题　·　${Object.keys(T).length-ids.length} 个二级议题</p></div>
+ <div>${tally(records)}<br><small>关联材料去重合计 · ${D.manualRounds?'手动采集与':''}多轮扩搜</small></div></div>
+ <section><div class="line"><h2>${D.path.length} 个主干议题 · ${Object.keys(D.branches).length} 个分支</h2></div>
+ <div class="flow" style="grid-template-columns:${columns.join(' var(--gap) ')}">${join(flow)}</div></section>
+ ${join(ids.filter(t=>!D.path.includes(t)&&!D.branches[t]).map(topicBtn))}
+ <div id="explorer">
+ <div class="line tools"><div class="row">
+ <select id="scope" aria-label="事件范围"><option value="linked">已归入议题</option><option value="all">全部专题事件</option><option value="other">未归入议题</option></select>
+ <select id="issueFilter" aria-label="按议题筛选"><option value="">全部议题</option>${join(ids.map(t=>`<option value="${t}">${esc(T[t].label)}</option>`))}</select>
+ <input id="eventSearch" type="search" placeholder="搜索事件" aria-label="搜索事件">
+ </div><div class="row" id="period"></div></div>
+ <div id="curves"></div><div id="chronology"></div></div>
+ ${bridgeFeed()}`;
+ setupExplorer();
+}
+let tid='',sub='',day='',platform='',filter='',query='',eventId='',pages=[1,1],lists=[];
+const colors={news:'#1475b9',weibo:'#c15d25',bluesky:'#008574'};
+const hiddenSeries=new Set();
+const XBAND=.08;
+let xbreak=-1;
+// Low-data prefix is compressed into XBAND so the peak window occupies the centre.
+const position=(i,n)=>n===1 ? 0.5 : xbreak<0 ? i/(n-1) :
+ i<=xbreak ? XBAND*i/xbreak : XBAND+(1-XBAND)*(i-xbreak)/(n-1-xbreak);
+function pickBreak(values){
+ const total=values.reduce((a,b)=>a+b,0);
+ if(!total)return -1;
+ let peak=0;values.forEach((v,i)=>{if(v>values[peak])peak=i});
+ let cut=-1;
+ for(let i=0;i<=values.length-14;i++){
+  if(values.slice(i,i+14).reduce((a,b)=>a+b,0)>=total*.1){cut=i;break}
+ }
+ if(cut<0)return -1;
+ cut=Math.min(cut,Math.max(14,peak-28));
+ return cut>14?cut:-1;
+}
+let chartEvents=[],byDate={},chartDays=[];
+// Real span of a series: first and last day that actually carry material.
+function span(refs,dates=days){
+ const total=series(refs,dates),live=total.map((v,i)=>[v,i]).filter(([v])=>v>0);
+ return live.length?[live[0][1],live.at(-1)[1]]:-1;
+}
+function axisStep(max){
+ const target=Math.max(1,max/4),unit=10**Math.floor(Math.log10(target));
+ return [1,2,2.5,3,4,5,6,8,10].map(v=>v*unit).find(v=>v>=target&&Number.isInteger(v));
+}
+function eventDates(refs,eventIds){
+ const found=new Map(),allowed=new Set(eventIds);
+ for(const r of refs)for(const id of docs[r].events){
+  if(!allowed.has(id))continue;
+  if(!found.has(id))found.set(id,{id,date:docs[r].day,count:0});
+  const event=found.get(id);
+  if(docs[r].day<event.date)event.date=docs[r].day;
+  event.count++;
+ }
+ return eventIds.filter(id=>found.has(id)).map(id=>found.get(id));
+}
+function chart(refs,dates,overall=false){
+ chartEvents=overall?(view.base?Object.values(D.marks).filter(m=>dates.includes(m.date)):[]):eventDates(refs,T[sub||tid].events);
+ const limits=overall?[0,dates.length-1]:span(refs,dates);
+ if(limits===-1)return '<section><h2>每日热度与关键事件</h2><p>当前筛选下没有新闻或主帖。</p></section>';
+ dates=dates.slice(limits[0],limits[1]+1);
+ chartDays=dates;
+ const totals=series(refs,dates);
+ xbreak=overall&&view.range?-1:pickBreak(totals);
+ byDate={};
+ for(const ev of chartEvents)(byDate[ev.date]??=[]).push(ev);
+ const sources=Object.keys(colors).filter(k=>overall||!platform||k==='news'||k===platform);
+ const visible=sources.filter(k=>overall||!hiddenSeries.has(k));
+ const breakdown=visible.map(k=>series(refs.filter(r=>source(r)===k),dates));
+ const counts=overall?[totals]:breakdown;
+ const max=Math.max(...counts.flat()),step=axisStep(max),n=Math.max(1,Math.ceil(max/step)),top=n*step;
+ const ticks=Array.from({length:n+1},(_,i)=>`<div class="tick" style="bottom:${100*i/n}%"><span>${fmt(i*step)}</span></div>`);
+ const zoomed=overall&&view.range;
+ const xticks=dates.map((d,i)=>[d,i])
+  .filter(([d,i])=>zoomed?i%Math.ceil(dates.length/5)===0:!i||d.endsWith('-01'))
+  .filter(([d,i])=>xbreak<0||i===0||i>xbreak+3)
+  .map(([d,i])=>`<span class="xtick${i?'':' first'}" style="left:${100*position(i,dates.length)}%">${d.slice(5)}</span>`);
+ const keys=overall?new Set(Object.keys(byDate)):new Set(chartEvents.slice(0,5).map(e=>e.date));
+ const chosen=chartEvents.find(e=>e.id===eventId);
+ if(chosen)keys.add(chosen.date);
+ const info=i=>{
+  const d=dates[i],events=byDate[d]||[];
+  const extra=!events.length?'':overall?`　讨论：${events[0].label}`:`　${events.length} 个事件 · ${D.events[events[0].id].label}`;
+  const total=overall?`合计 ${fmt(counts[0][i])}　`:'';
+  return `${d}　${total}${visible.map((k,j)=>`${platforms[k]} ${fmt(breakdown[j][i])}`).join('　')}${extra}`;
+ };
+ const xs=dates.map((d,i)=>position(i,dates.length));
+ const hit=dates.map((d,i)=>{
+  const l=i?(xs[i-1]+xs[i])/2:0,r=i<dates.length-1?(xs[i]+xs[i+1])/2:1,tip=esc(info(i));
+  return `<button data-action="${overall?'inspectDay':'day'}" data-value="${d}" style="left:${100*l}%;right:${100*(1-r)}%"
+   data-tip="${tip}" aria-label="${tip}" class="${day===d?'selected':''}"></button>`;
+ });
+ const description=overall?`每日新闻与主帖去重合计（UTC）${chartEvents.length?' · 标注为主帖增长日的讨论内容':''}${xbreak<0?'':' · 前段压缩'}`:
+  chosen?eventInfo(chosen):day&&dates.includes(day)?info(dates.indexOf(day)):`${dates[0]} 至 ${dates.at(-1)} · UTC${xbreak<0?'':' · 前段压缩'}`;
+ const header=overall?`<h2>${view.base?'整体':'所选事件'}热度与当日讨论</h2><small>共 ${fmt(refs.length)} 条　${visible.map((k,j)=>`${platforms[k]} ${fmt(breakdown[j].reduce((a,b)=>a+b,0))}`).join('　')}</small>`:
+ `<h2>每日热度与关键事件</h2><div class="row legend">
+ ${join(sources.map(k=>`<button data-action="toggle" data-value="${k}" aria-pressed="${visible.includes(k)}"
+ ${visible.length===1&&visible[0]===k?'disabled':''}><i style="background:${colors[k]}"></i>${platforms[k]}</button>`))}
+ ${chartEvents.length>5?btn('allEvents','',`全部事件 (${chartEvents.length})`,'chip'):''}</div>`;
+ return `<section id="heat"><div class="line">${header}</div>
+ <div id="hover" data-default="${esc(description)}"><span>${esc(description)}</span></div>
+ <div class="chart"><span class="axisUnit">数量（条）</span><div class="marks"></div>
+ <div class="plot">${join(ticks)}${join(xticks)}
+ ${xbreak<0?'':`<div class="skip" style="width:${100*XBAND}%"><span class="skiptag">压缩</span></div>
+ <div class="brk" style="left:${100*XBAND}%" title="${dates[0]} 至 ${dates[xbreak]} 低数据段已压缩">
+ <svg viewBox="0 0 15 24"><path d="M2 22 L13 12 M2 12 L13 2"/></svg></div>`}
+ ${join([...keys].sort().map(d=>{
+  const i=dates.indexOf(d);
+  return `<div class="guide ${d===chosen?.date?'selected':''}" data-date="${d}" style="left:${100*position(i,dates.length)}%;--level:${100*totals[i]/top}%"></div>`;
+ }))}
+ <svg viewBox="0 0 1000 100" preserveAspectRatio="none">${join(counts.map((a,j)=>line(a,top,overall?'#007567':colors[visible[j]],overall)))}</svg>
+ <div class="hits">${join(hit)}</div></div>
+ ${overall?`<div id="eventRail"><div class="railHead"><b>事件脉络</b><small id="railNote"></small>
+ <small class="railScale">事件数　少<i></i><i></i><i></i>多</small></div>
+ <div id="railTrack" role="group" aria-label="按首次提及日期聚合的事件"></div></div>`:''}</div>
+ ${overall?`<div id="eventFocus" data-top="${top}"></div>`:''}</section>`;
+}
+const timeline=Object.entries(D.timeline).map(([id,e])=>{
+ const daily={};
+ for(const r of e.refs){
+  const row=daily[docs[r].day]??={news:0,weibo:0,bluesky:0,total:0};
+  row[source(r)]++;row.total++;
+ }
+ const dates=Object.keys(daily).sort();
+ const topics=[...new Set((D.events[id]?.tags||[]).map(t=>t.split('.')[0]))];
+ return {...e,id,daily,topics,first:dates[0],last:dates.at(-1)};
+});
+const view={};
+function setupExplorer(){
+ const scope=$('#scope'),issue=$('#issueFilter'),search=$('#eventSearch');
+ function filterEvents(){
+  const q=search.value.trim().toLowerCase();
+  issue.disabled=scope.value==='other';
+  if(issue.disabled)issue.value='';
+  view.base=scope.value==='linked'&&!issue.value&&!q;
+  view.events=timeline.filter(e=>(scope.value==='all'||(scope.value==='linked')===!!D.events[e.id])
+   &&(!issue.value||e.topics.includes(issue.value))&&e.label.toLowerCase().includes(q));
+  view.refs=view.base?records:[...new Set(view.events.flatMap(e=>e.refs))];
+  view.range=null;
+  drawExplorer();
+ }
+ scope.onchange=issue.onchange=search.oninput=filterEvents;
+ filterEvents();
+}
+function drawExplorer(){
+ view.selected=null;
+ view.date='';
+ view.month='';
+ view.cluster='';
+ const [start,end]=view.range||[days[0],days.at(-1)];
+ const dates=days.filter(d=>d>=start&&d<=end);
+ const refs=view.refs.filter(r=>docs[r].day>=start&&docs[r].day<=end);
+ const live=span(refs,dates);
+ chartDays=view.range||live===-1?dates:dates.slice(live[0],live[1]+1);
+ view.byDay=Object.fromEntries(chartDays.map(d=>[d,{fresh:[],active:[],posts:0}]));
+ for(const r of refs)if(!news(r))view.byDay[docs[r].day].posts++;
+ for(const ev of view.events){
+  if(view.byDay[ev.first])view.byDay[ev.first].fresh.push(ev);
+  for(const d of Object.keys(ev.daily))if(view.byDay[d])view.byDay[d].active.push(ev);
+ }
+ for(const [d,row] of Object.entries(view.byDay)){
+  row.fresh.sort((a,b)=>b.daily[d].total-a.daily[d].total||b.refs.length-a.refs.length);
+  row.active.sort((a,b)=>b.daily[d].total-a.daily[d].total);
+ }
+ $('#curves').innerHTML=refs.length?chart(refs,chartDays,true):'<p>当前范围没有关联新闻或主帖。</p>';
+ placeEvents();
+ drawRail();
+ drawDays();
+}
+// Use only phrases present in the representative title; never infer a stage from its date.
+function railKeyword(title){
+ const qualifier=title.match(/误报|辟谣|澄清|否认|驳斥|传闻|质疑|指控|传言|谣言/);
+ if(qualifier)return qualifier[0];
+ if(/要求|提议|建议|拟议|拒绝|反对|可能|考虑|呼吁|计划|力争|寻求|敦促|未能|推迟|取消/.test(title))return '';
+ return title.match(/出口管制|出口许可|芯片走私|风险简报|独立调查|闭门听证|公开听证|股价|市值|芯片股|国宴|峰会|内控缺陷|证词分歧|质押贷款|公开回应|调查|传闻|曝光|道歉|致歉|辞职|辞任|请愿|复职|起诉|诉讼|听证|传唤|问询|作证|审查|季报|披露|否认|回应|访华|会晤|订单|采购|收购|发布|贷款|任命|罢免|辞去|辞呈|合规|改革|监管|声明/)?.[0]||'';
+}
+function drawRail(){
+ const rail=$('#railTrack');if(!rail)return;
+ const width=rail.clientWidth,groups=[];
+ chartDays.forEach((d,i)=>{
+  const fresh=view.byDay[d].fresh;if(!fresh.length)return;
+  const x=position(i,chartDays.length)*width;
+  let group=groups.at(-1);
+  if(!group||x-group.x>=(width<600?36:30)){
+   group={start:d,left:x,events:[]};groups.push(group);
+  }
+  group.x=(group.left+x)/2;group.end=d;group.events.push(...fresh);
+ });
+ $('#eventRail').hidden=!groups.length;
+ const used=new Set(),labels=[];
+ for(const g of [...groups].sort((a,b)=>b.events.length-a.events.length)){
+  g.events.sort((a,b)=>b.daily[b.first].total-a.daily[a.first].total);
+  g.main=g.events[0];
+  g.anchor=Math.max(28,Math.min(width-28,g.x));
+  if(labels.some(x=>Math.abs(x-g.anchor)<Math.max(60,width/13)))continue;
+  for(const e of g.events){
+   const word=railKeyword(e.label);
+   if(!word||used.has(word))continue;
+   g.main=e;g.tag=word;used.add(word);labels.push(g.anchor);break;
+  }
+ }
+ const max=Math.max(1,...groups.map(g=>g.events.length));
+ rail.innerHTML=join(groups.map(g=>{
+  const period=g.start===g.end?g.start.slice(5):`${g.start.slice(5)} 至 ${g.end.slice(5)}`;
+  const tip=`${period} · 首次提及：${g.main.label}`;
+  const size=6+14*Math.sqrt(g.events.length/max);
+  const shift=g.anchor-g.x;
+  return `<button class="railPoint" data-action="cluster" data-value="${g.start}/${g.end}"
+   data-count="${g.events.length}" data-note="${esc(tip)}" aria-label="${esc(tip)}"
+   style="left:${g.x}px;--dot:${size}px">${g.tag?`<b style="transform:translateX(${shift}px)">${esc(g.tag)}</b>`:''}</button>`;
+ }));
+ syncRail();
+}
+function syncRail(){
+ const note=$('#railNote');if(!note)return;
+ const [start,end]=view.cluster.split('/');
+ for(const hit of main.querySelectorAll('.hits button')){
+  const d=hit.dataset.value;
+  hit.classList.toggle('railDay',!!end&&d>=start&&d<=end);
+ }
+ let selected='';
+ for(const point of main.querySelectorAll('.railPoint')){
+  const active=point.dataset.value===view.cluster;
+  point.setAttribute('aria-pressed',active);
+  if(active)selected=point.dataset.note;
+ }
+ note.textContent=note.dataset.default=selected||'按新闻或主帖首次提及的日期排列';
+}
+function selectCluster(value){
+ view.cluster=view.cluster===value?'':value;
+ view.month='';
+ $('#heat .monthBand')?.remove();
+ showDate('',true);
+}
+function monthTabs(){
+ if(view.range)return '';
+ const counts=new Map([['',0]]);
+ for(const d of chartDays){
+  const m=d.slice(0,7),n=view.byDay[d].fresh.length;
+  counts.set(m,(counts.get(m)||0)+n);
+  counts.set('',counts.get('')+n);
+ }
+ return `<div id="months" role="group" aria-label="按首次出现月份筛选事件">${join([...counts].map(([m,n])=>
+  `<button data-action="month" data-value="${m}" aria-pressed="${!view.date&&!view.cluster&&view.month===m}" ${m&&!n?'disabled':''}>
+   <b>${m?Number(m.slice(5))+'月':'全部'}</b><small>${fmt(n)} 个事件</small></button>`))}</div>`;
+}
+function timeActions(){
+ const full=btn('fullView','','返回全局');
+ const local=view.date||view.cluster||view.month||view.range||view.selected;
+ const period=view.range?`放大区间 ${view.range.map(d=>d.slice(5)).join(' 至 ')}`:'全期曲线';
+ $('#period').innerHTML=`<small>${period}</small>${local?full:''}`;
+ $('#timeActions').innerHTML=(view.month&&!view.date?btn('expandMonth','',`放大 ${Number(view.month.slice(5))} 月`,'chip'):'')+
+  ((view.date||view.cluster)&&(view.range||view.month)?btn('showDate','','返回区间','chip'):'')+(local?full:'');
+}
+function selectMonth(m){
+ view.month=m;
+ $('#heat .monthBand')?.remove();
+ if(m){
+  const indices=chartDays.map((d,i)=>d.startsWith(m)?i:-1).filter(i=>i>=0);
+  const x=i=>100*position(i,chartDays.length);
+  const first=indices[0],last=indices.at(-1);
+  const left=first?(x(first-1)+x(first))/2:0;
+  const right=last===chartDays.length-1?100:(x(last)+x(last+1))/2;
+  $('#heat .hits').insertAdjacentHTML('beforebegin',`<div class="monthBand" style="left:${left}%;width:${right-left}%"></div>`);
+ }
+ showDate('');
+}
+function zoom(start,end){
+ view.range=start?[start,end]:null;
+ drawExplorer();
+}
+function setupBrush(){
+ let origin=null,mask;
+ const hitAt=x=>{
+  const hits=[...main.querySelectorAll('#heat .hits button')];
+  return (hits.find(b=>x<=b.getBoundingClientRect().right)||hits.at(-1)).dataset.value;
+ };
+ const panel=$('#curves');
+ panel.onpointerdown=e=>{
+  if(e.button!==0||!e.target.closest('.hits'))return;
+  origin=e.clientX;
+ };
+ panel.onpointermove=e=>{
+  if(origin===null||Math.abs(e.clientX-origin)<5&&!mask)return;
+  if(!mask){
+   panel.setPointerCapture(e.pointerId);
+   mask=document.createElement('div');mask.className='brush';$('.plot').append(mask);
+  }
+  const box=$('.plot').getBoundingClientRect(),x=Math.max(box.left,Math.min(box.right,e.clientX));
+  mask.style.left=Math.min(x,origin)-box.left+'px';mask.style.width=Math.abs(x-origin)+'px';
+ };
+ function finish(e){
+  if(mask&&e.type==='pointerup'){
+   const a=hitAt(Math.min(origin,e.clientX)),b=hitAt(Math.max(origin,e.clientX));
+   if(a!==b)zoom(a,b);
+  }
+  mask?.remove();mask=null;origin=null;
+ }
+ panel.onpointerup=panel.onpointercancel=finish;
+ panel.onpointerleave=e=>{if(!mask)origin=null};
+}
+function eventRows(events,date,limit=3){
+ const rows=events.map(e=>{
+  const c=e.daily[date];
+  const numbers=c?`新闻 ${fmt(c.news)}　微博 ${fmt(c.weibo)}　Bluesky ${fmt(c.bluesky)}`:`互动 ${e.comments.length}`;
+  return `<div class="entry"><button data-action="focusEvent" data-value="${e.id}" ${c?'':'disabled'}>
+   ${esc(e.label)}${D.events[e.id]?'':' <small>未归入议题</small>'}</button>
+   <small>${numbers}</small>${btn('sources',e.id,'原文','chip')}</div>`;
+ });
+ return join(rows.slice(0,limit))+(rows.length>limit?`<details><summary>其余 ${rows.length-limit} 个事件</summary>${join(rows.slice(limit))}</details>`:'');
+}
+function drawDays(){
+ const [from,to]=view.cluster.split('/');
+ const dates=view.date?[view.date]:chartDays.filter(d=>to?d>=from&&d<=to:d.startsWith(view.month));
+ const n=dates.reduce((s,d)=>s+view.byDay[d].fresh.length,0);
+ const undated=view.date||view.range||view.month||view.cluster?[]:view.events.filter(e=>!e.first);
+ const list=dates.map(d=>{
+  const {fresh,active,posts}=view.byDay[d];
+  if(!fresh.length&&!view.date&&(!view.range||view.cluster))return '';
+  const ongoing=active.filter(e=>e.first!==d);
+  if(!view.date&&!active.length)return '';
+  return `<div class="dateGroup" data-date="${d}">
+   <div class="row">${btn('showDate',d,d.slice(5),'dateTitle')}<b>首次出现 ${fresh.length}</b>
+   <small>当日主帖 ${fmt(posts)} 条</small></div>
+   ${eventRows(fresh,d)}
+   ${ongoing.length&&!view.cluster&&(view.date||view.range)?`<details ${view.date?'open':''}><summary>持续讨论 ${ongoing.length} 个事件</summary>${eventRows(ongoing,d)}</details>`:''}
+  </div>`;
+ });
+ const label=to?[...new Set([from,to])].map(d=>d.slice(5)).join(' 至 '):
+  view.date?view.date.slice(5):view.range?view.range.map(d=>d.slice(5)).join(' 至 '):'';
+ $('#chronology').innerHTML=`<div class="line"><h2>事件时间线${label?' · '+label:''}</h2>
+  <div class="row" id="timeActions"></div></div>
+  <small>按新闻或主帖首次提及日期统计${label?` · 首次出现 ${fmt(n)} 个事件`:''}${undated.length?` · 另有 ${undated.length} 个仅见于互动`:''}</small>
+  ${monthTabs()}
+  <div id="eventList">${join(list)||'<p>当前范围没有可定位的事件。</p>'}
+  ${undated.length?`<details id="undated"><summary>仅互动，无新闻或主帖日期 · ${undated.length}</summary>${eventRows(undated,'',undated.length)}</details>`:''}</div>`;
+ timeActions();
+}
+function showDate(d,fromRail=false){
+ if(!fromRail)view.cluster='';
+ syncRail();
+ if(d&&view.month&&!d.startsWith(view.month)){
+  view.month='';
+  $('#heat .monthBand')?.remove();
+ }
+ view.date=d;
+ const box=$('#hover');
+ if(box){
+  if(!box.dataset.original)box.dataset.original=box.dataset.default;
+  box.dataset.default=box.firstElementChild.textContent=d?main.querySelector(`.hits [data-value="${d}"]`).dataset.tip:box.dataset.original;
+ }
+ for(const hit of main.querySelectorAll('.hits button'))hit.classList.toggle('selected',hit.dataset.value===d);
+ drawDays();
+ if(d)$('#chronology').scrollIntoView({block:'nearest'});
+}
+function focusEvent(id){
+ const panel=$('#eventFocus'),plot=$('#heat .plot');
+ if(!panel)return;
+ plot.querySelectorAll('.eventBand,.eventCurve').forEach(el=>el.remove());
+ panel.innerHTML='';
+ view.selected=null;
+ if(!id){timeActions();return}
+ const ev=D.timeline[id],values=series(ev.refs,chartDays);
+ view.selected=Object.fromEntries(chartDays.map((d,i)=>[d,values[i]]));
+ timeActions();
+ const x=i=>100*position(i,values.length);
+ const first=x(values.findIndex(Boolean)),last=x(values.findLastIndex(Boolean));
+ const curve=line(values,Number(panel.dataset.top),'#c15d25').replace('<polyline','<polyline class="eventCurve"').replace('<line ','<line class="eventCurve" ');
+ plot.insertAdjacentHTML('afterbegin',`<div class="eventBand" style="left:${first}%;width:${last-first}%"></div>`);
+ plot.querySelector('svg[viewBox="0 0 1000 100"]').insertAdjacentHTML('beforeend',curve);
+ const peak=Math.max(...values);
+ panel.innerHTML=`<div class="row"><b>橙线 · ${esc(ev.label)}</b>
+ <span>区间最高 ${chartDays[values.indexOf(peak)].slice(5)} · ${fmt(peak)} 条</span>
+ ${btn('sources',id,'原文','chip')}${btn('focusEvent','','取消对比','chip')}</div>`;
+ $('#heat').scrollIntoView({block:'nearest'});
+}
+function eventSources(id,page=0,preferred=view.date){
+ const ev=D.timeline[id],refs=ev.refs.length?ev.refs:ev.comments;
+ const visible=refs.filter(r=>!view.range||view.byDay[docs[r].day]).sort((a,b)=>
+  Number(docs[b].day===preferred)-Number(docs[a].day===preferred)||docs[a].day.localeCompare(docs[b].day));
+ const size=10;
+ pop(ev.label,`<div class="row">关联材料 ${fmt(visible.length)} 条
+  ${page?btn('sourcePage',`${id}/${page-1}/${preferred}`,'上一页','chip'):''}
+  ${(page+1)*size<visible.length?btn('sourcePage',`${id}/${page+1}/${preferred}`,'下一页','chip'):''}</div>
+  ${join(visible.slice(page*size,page*size+size).map(item))}`);
+}
+function eventInfo(ev){
+ if(ev.label)return `${ev.date} · 主帖比前一天增加 ${fmt(ev.gain)} 条 · 讨论：${ev.label}`;
+ return `${ev.date} 首次出现 · ${D.events[ev.id].label} · ${ev.count} 份材料`;
+}
+function discussion(date){
+ const ev=D.marks[date];
+ const preview=r=>`<button class="item" data-action="doc" data-value="${esc(r)}">
+  <small>${esc(platforms[docs[r].source]||docs[r].source)} · ${date}</small>
+  <span class="clip">${esc(docs[r].text.slice(0,240))}</span></button>`;
+ pop(date+' · 当日讨论',`<h3>${esc(ev.label)}</h3>
+  <p>整体主帖　${fmt(ev.total-ev.gain)} → ${fmt(ev.total)}（较前日 +${fmt(ev.gain)}）</p>
+  <p>关联主帖　${fmt(ev.previous)} → ${fmt(ev.posts)}<br><small>归并事件：${esc(D.events[ev.id].label)}</small></p>
+  <p>其中 ${fmt(ev.mentions)} 条主帖被归为上方讨论内容</p>
+  ${join(ev.examples.map(preview))}
+  ${ev.news.length?`<h3>同日关联报道</h3>${join(ev.news.map(preview))}`:''}
+  <small>按主帖增量选日期，每月优先保留一天。标题取增量最大事件组中当天最常见的原始标签，反映讨论内容，不代表已证实的事实或因果关系。</small>`);
+}
+function placeEvents(){
+ const area=$('.marks');if(!area)return;
+ const width=area.clientWidth,ends=[],leaders=[],labels=[],pitch=tid?34:50;
+ const guides=[...main.querySelectorAll('.guide')];
+ for(const guide of guides){
+  const date=guide.dataset.date,events=byDate[date],single=events.length===1;
+  const event=events.find(e=>e.id===eventId)||events[0];
+  const x=parseFloat(guide.style.left)*width/100;
+  const title=event.label||D.events[event.id].label;
+  const size=Math.min(width,tid?Math.min(width<560?174:232,64+14*title.length+(single?0:28)):Math.max(160,70+7*title.length));
+  const left=Math.min(width-size,Math.max(0,x-size/2));
+  // Keep the leader anchored at the true date, even when the title touches an edge.
+  let lane=ends.findIndex(end=>end+6<=left);
+  if(lane<0)lane=ends.length;
+  ends[lane]=left+size;
+  const tip=eventInfo(event)+(single?'':` · 同日另有 ${events.length-1} 个事件`);
+  labels.push(`<button class="mark ${event.id===eventId?'active':''}" data-action="${!tid?'inspectEvents':single?'event':'eventGroup'}"
+    data-value="${tid&&single?event.id:date}" data-tip="${esc(tip)}" aria-label="${esc(tip)}"
+    style="left:${left}px;width:${size}px;bottom:${20+lane*pitch}px">
+    <b>${date.slice(5)}</b><span>${esc(title)}</span>${single?'':`<strong>+${events.length-1}</strong>`}</button>`);
+  leaders.push({x,y:20+lane*pitch,anchor:Math.max(left+7,Math.min(left+size-7,x))});
+ }
+ const h=ends.length*pitch+20;
+ area.style.height=h+'px';
+ area.innerHTML=`<svg class="leaders" aria-hidden="true">${join(leaders.map(l=>`<path d="M${l.anchor} ${h-l.y} L${l.x} ${h-10}" stroke="#77968e" fill="none"/>`))}</svg>${join(labels)}`;
+}
+function distribution(refs,j){
+ const labels=j?D.stance:D.mood,colors=['#008574','#6b8490','#c45631','#9865a4','#adb4ba'];
+ return join(labels.map((l,i)=>{
+  const n=refs.filter(r=>docs[r].labels[tid][j]===l).length,p=refs.length?100*n/refs.length:0;
+  return `<button class="bar ${filter===j+l?'on':''}" data-action="filter" data-value="${j+l}">${l}<i style="width:${p}%;background:${colors[l==='无法判断'?4:i]}"></i><span>${n} · ${p.toFixed(0)}%</span></button>`;
+ }));
+}
+function item(r){
+ const d=docs[r],labels=d.labels[tid];
+ return `<article><small>${esc(platforms[d.source]||d.source)} · ${d.day} ${news(r)?(d.scope==='snippet'?'· 摘要':'· 全文'):esc(labels?.join(' / ')||'')}</small>
+ <button class="item" data-action="doc" data-value="${esc(r)}"><span class="clip">${esc(d.text.slice(0,240))}</span></button>
+ <div class="row">${join(d.tags.filter(x=>T[x]&&(!x.includes('.')||x.startsWith(tid+'.'))).map(topicBtn))}</div></article>`;
+}
+function list(j){
+ const a=lists[j],p=pages[j],start=6*(p-1);
+ return `<div class="line"><h2>${j?'社媒主帖':'新闻报道'} · ${fmt(a.length)}</h2>
+ <div>${p>1?btn('prev',j,'←'):''}${p} / ${Math.ceil(a.length/6)||1}${a.length>start+6?btn('next',j,'→'):''}</div></div>
+ ${join(a.slice(start,start+6).map(item))||'<p>当前条件下没有材料</p>'}`;
+}
+function detail(){
+ const t=T[tid],context=groups[tid].filter(r=>(!sub||docs[r].tags.includes(sub))&&
+ (!query||matches(r,query))&&(!platform||news(r)||source(r)===platform));
+ const lim=span(context,days),dates=lim===-1?[]:days.slice(lim[0],lim[1]+1);
+ const scope=context.filter(r=>!eventId||docs[r].events.includes(eventId));
+ const rows=scope.filter(r=>!day||docs[r].day===day),posts=rows.filter(r=>!news(r));
+ const labelled=posts.filter(r=>docs[r].labels[tid]);
+ lists=[rows.filter(news),filter?labelled.filter(r=>docs[r].labels[tid][Number(filter[0])]===filter.slice(1)):posts];
+ const links=Object.keys(D.links).filter(k=>k.split(':').includes(tid));
+ const trend=D.mood.slice(0,3).map(l=>series(scope.filter(r=>docs[r].labels[tid]?.[0]===l),dates));
+ const max=Math.max(0,...trend.flat());
+ main.innerHTML=`<div class="head">${btn('home','','← 议题传导链','green')}<h1>${esc(t.label)}</h1><p>讨论焦点：${esc(t.description)}</p>
+ <div class="row tabs"><b>二级议题（${t.children.length}）</b>${join(['',...t.children].map(s=>btn('sub',s,s?T[s].label:'全部',sub===s?'active':'chip')))}</div>
+ <div class="line"><div class="row">${join(['','weibo','bluesky'].map(p=>btn('platform',p,platforms[p]||'全部平台',p===platform?'active':'')))}
+ ${day?btn('day',day,day+' ×','chip'):''}${query?btn('query','',query+' ×','chip'):''}${eventId?btn('event',eventId,D.events[eventId].label+' ×','chip'):''}</div>
+ <div>${btn('jump','news','新闻 '+fmt(lists[0].length)+' ↓','green')}${btn('jump','posts','主帖 '+fmt(posts.length)+' ↓','green')}</div></div>
+ <div class="row">${btn('log','','搜索线索','chip')}${btn('direct','',`原文补充关联 ${groups[tid].filter(r=>docs[r].direct).length}`,'chip')}</div>
+ <details><summary>关联议题与证据 · ${links.length}</summary>${join(links.map(k=>btn('edge',k,k.split(':').map(x=>T[x].label).join(D.links[k].some(e=>e.directed)?' → ':' · '))))}</details></div>
+ ${chart(context,dates)}
+ <section ${D.targets[tid]?'':'hidden'}><div class="line"><h2>主帖情感与立场</h2><small>标注样本 ${labelled.length} / ${posts.length} 条</small></div>
+ <div class="cols"><div><b>对议题的情感</b>${distribution(labelled,0)}</div><div><b>对「${esc(D.targets[tid])}」的立场</b>${distribution(labelled,1)}</div></div>
+ <details><summary>样本每日情感 · 正面 / 中性 / 负面</summary>
+ <div class="legend">${join(['#008574','#6b8490','#c45631'].map((c,i)=>`<i style="background:${c}"></i>${D.mood[i]}　`))}最高 ${max} 条 / 日</div>
+ <div class="plot"><svg viewBox="0 0 1000 100" preserveAspectRatio="none">${join(trend.map((a,i)=>line(a,max,['#008574','#6b8490','#c45631'][i])))}</svg></div><div class="line"><small>${dates[0]?.slice(5)||''}</small><small>${dates.at(-1)?.slice(5)||''}</small></div></details></section>
+ <section><div class="cols"><div id="news">${list(0)}</div><div id="posts">${filter?btn('filter','',filter.slice(1)+' ×','active'):''}<div id="postList">${list(1)}</div></div></div></section>`;
+ placeEvents();
+}
+function material(r){
+ const d=docs[r],url=/^https?:\/\//i.test(d.url)?`<a href="${esc(d.url)}" target="_blank" rel="noopener noreferrer">打开来源 ↗</a>`:'';
+ const provenance=d.round>D.manualRounds?`扩搜第 ${d.round-D.manualRounds} 轮`:d.round?`手动第 ${d.round} 轮`:'';
+ pop(`${platforms[d.source]||d.source} · ${d.day}`,`<div class="row">${join(d.tags.map(topicBtn))}</div>
+ <p>${esc(provenance)} ${esc(d.q)}　${url}</p>
+ ${d.direct?'<small>DS Flash · 原文直接归类</small>':''}
+ ${d.round>D.manualRounds&&D.queries.some(x=>x.q===d.q&&x.round===d.round-D.manualRounds)?btn('trace',r,'查看搜索线索','chip'):''}
+ ${join(Object.entries(d.labels).map(([t,l])=>`<p>${esc(T[t].label)} · ${l[0]}<br>对「${esc(D.targets[t])}」：${l[1]}</p>${d.stanceQuotes?.[t]?`<blockquote>${esc(d.stanceQuotes[t])}</blockquote>`:''}`))}
+ <div class="body">${esc(d.text)}</div>
+ ${d.platform?`<p>赞 ${d.likes??'未知'}　回复 ${d.replies??'未知'}　转发 ${d.shares??'未知'}</p>`:''}
+ <small>${esc(r)}</small>
+ ${join(d.events.map(e=>`<p>${esc(D.events[e].label)}</p>`))}
+ ${d.comments?`<details><summary>已采集的回复与引用 · ${d.comments.length}</summary>${join(d.comments.map(c=>`<article><small>${docs[c].day}</small><br>${esc(docs[c].text)}</article>`))}</details>`:''}`);
+}
+function evidence(k){
+ const [x,y]=k.split(':'),edges=D.links[k];
+ const refs=D.support[k]||[],lead=refs[0];
+ const rank=e=>Number(e.directed&&!e.conflict)*(1+Number(e.quotes.some(([r])=>r===lead)));
+ const both=groups[x].filter(r=>docs[r].tags.includes(y));
+ const candidates=both.filter(r=>!news(r)&&docs[r].events.some(e=>T[x].events.includes(e)&&!T[y].events.includes(e))&&
+  docs[r].events.some(e=>T[y].events.includes(e)&&!T[x].events.includes(e)));
+ pop('关联依据',`<div class="row">${topicBtn(x)} ${edges.some(e=>e.directed)?'→':'·'} ${topicBtn(y)}</div>
+  <p>共现材料：${tally(both)}</p>${btn('pairLog',k,'跨议题搜索记录','chip')}
+  ${lead?`<p>有向关系依据 · ${refs.length} 份材料</p>${btn('doc',lead,docs[lead].day+' · '+(platforms[docs[lead].source]||docs[lead].source)+' · 查看原文','chip')}`:''}
+  ${join((D.bridges[k]||[]).map(([r,text,why])=>`<div class="bridge"><b>${esc(why)}</b><blockquote>${esc(text)}</blockquote>${btn('doc',r,docs[r].day+' · 桥接原帖')}</div>`))}
+ <details><summary>桥接候选 · ${candidates.length} 条主帖</summary>${join(candidates.slice(0,10).map(item))}</details>
+  ${join([...edges].sort((a,b)=>rank(b)-rank(a)).map(e=>`<article>
+ <b>${kinds[e.kind]} ${e.conflict?'· 规则与模型有分歧':''}</b>
+ <p>${esc(D.events[e.a].label)} ${e.directed?'→':'·'} ${esc(D.events[e.b].label)}</p>
+ <details><summary>判定依据</summary>${esc(e.basis)}</details>
+ ${join(e.quotes.map(([r,text])=>`<blockquote>${esc(text)}</blockquote>${btn('doc',r,`${docs[r].day} · ${docs[r].source} · 原文`,'chip')}`))}
+ </article>`))}`);
+}
+function log(pair='',ref=''){
+ const tags=ref?[]:pair?pair.split(':'):tid?[tid]:[],index=new Map();
+ for(const r of records){
+  const d=docs[r];if(!(d.round>D.manualRounds)||!tags.every(t=>d.tags.includes(t)))continue;
+  const key=(d.round-D.manualRounds)+':'+d.q;
+  if(!index.has(key))index.set(key,[]);
+  index.get(key).push(r);
+ }
+ const q=D.queries.filter(x=>x.phase==='query_yield').map(x=>({...x,refs:index.get(x.round+':'+x.q)||[]}))
+  .filter(x=>ref?x.refs.includes(ref):!tags.length||x.refs.length);
+ const stop=D.queries.find(x=>x.phase==='stop');
+ pop(tags.length?tags.map(t=>T[t].label).join(' · ')+' / 搜索记录':'自主搜索回放',`<p>${q.length} 个查询 · 按轮次与搜索词匹配</p>
+ ${join(D.queries.filter(x=>x.phase==='round').map(x=>{
+  const selected=q.filter(z=>z.round===x.round);if(!selected.length)return '';
+  return `<details ${ref?'open':''}><summary>第 ${x.round} 轮 · ${tags.length?`匹配 ${selected.length} 个查询`:`新增相关 ${x.new_relevant} · ${x.gain==null?'首轮':`增益 ${(100*x.gain).toFixed(2)}%`}`}</summary>
+  ${join(selected.map(z=>`<article><small>${z.found?`第 ${z.found} 轮发现`:'搜索线索'}</small>
+  <p>${z.parent?esc(z.parent)+' → ':''}${esc(z.label||z.event_label||'初始专题')}</p>
+  <b>${esc(z.q)}</b><p>${esc(z.reason)}</p>该查询新增相关 ${z.new_relevant}
+  ${z.refs.length?`<details><summary>匹配材料 ${z.refs.length} · 最近 5 条</summary>${join(z.refs.slice(0,5).map(item))}</details>`:''}</article>`))}</details>`;
+ }))}
+ ${!tags.length&&!ref&&stop?`<p>停止依据：${esc(stop.reason)}</p>`:''}`);
+}
+const matches=(r,q)=>docs[r].text.toLowerCase().includes(q.toLowerCase());
+function search(){
+ const q=$('#search').value.trim(),hit=s=>s.toLowerCase().includes(q.toLowerCase());
+ const rows=q?records.filter(r=>matches(r,q)):[];
+ pop(q||'议题与实体',`<div class="row">${join(Object.keys(T).filter(t=>hit(T[t].label)).map(topicBtn))}</div>
+ <p>${join(D.entities.filter(x=>hit(x.name)).map(x=>btn('entity',x.id,x.name,'entity')))}</p>
+ ${q?`<b>匹配材料 ${rows.length} · 最近 12 条</b>${join(rows.slice(0,12).map(item))}`:''}`);
+}
+function navigate(){
+ modal.close();const id=location.hash.slice(1);
+ tid=Object.hasOwn(T,id)?id.split('.')[0]:'';
+ sub=tid&&id.includes('.')?id:'';
+ day=platform=query=eventId=filter='';pages=[1,1];hiddenSeries.clear();
+ main.classList.toggle('overview',!tid);
+ if(tid)detail();else{overview();setupBrush()}scrollTo(0,0);
+}
+window.addEventListener('hashchange',navigate);
+$('#search').onkeydown=e=>{if(e.key==='Enter')search()};
+function inspectChart(e){
+ const point=e.target.closest('.railPoint');
+ if(point){
+  const note=$('#railNote');
+  note.textContent=e.type==='mouseover'||e.type==='focusin'?point.dataset.note:note.dataset.default;
+  return;
+ }
+ const target=e.target.closest('[data-tip]'),box=$('#hover');
+ if(!target||!box)return;
+ const active=e.type==='mouseover'||e.type==='focusin';
+ const count=!tid&&view.selected&&target.dataset.action==='inspectDay'?
+  `　所选事件 ${fmt(view.selected[target.dataset.value]||0)}`:'';
+ box.firstElementChild.textContent=active?target.dataset.tip+count:box.dataset.default;
+ if(!tid)for(const guide of main.querySelectorAll('.guide')){
+  guide.classList.toggle('selected',active&&guide.dataset.date===target.dataset.value);
+ }
+}
+for(const type of ['mouseover','mouseout','focusin','focusout'])main.addEventListener(type,inspectChart);
+window.addEventListener('resize',()=>{placeEvents();if(!tid)drawRail()});
+document.addEventListener('click',e=>{
+ const el=e.target.closest('[data-action]');if(!el)return;
+ const {action:a,value:v}=el.dataset;
+ switch(a){
+ case 'close':return modal.close();
+ case 'search':return search();
+ case 'log':return log();
+ case 'trace':return log('',v);
+ case 'pairLog':return log(v);
+ case 'direct':return pop('原文补充关联',join(groups[tid].filter(r=>docs[r].direct).map(item))||'暂无材料');
+ case 'about':return pop('数据说明',`<p>同一材料可关联多个议题，议题内按文档去重。</p>
+ <p>传导链：模型根据原文和事件关系推断讨论走向。桥接候选帖同时提及两个议题各自的事件。</p>
+ <p>全专题质检保留：新闻 ${fmt(D.corpus.news)}、微博主帖 ${fmt(D.corpus.weibo)}、Bluesky 主帖 ${fmt(D.corpus.bluesky)}。</p>
+ <p>首页默认按议题关联的新闻和主帖去重，不计互动。热度标注按主帖增长选取，事件脉络按材料首次提及排列，均不等同于事件发生时间。</p>
+ <p>情感与立场比例按当前筛选下的已标注主帖计算。</p>`);
+ case 'topic':case 'home':{
+  const hash=a==='home'?'':v;
+  if(hash===location.hash.slice(1))navigate();else location.hash=hash;return;
+ }
+ case 'entity':{
+  const x=D.entities.find(y=>y.id===v);
+  return pop(x.name,join(x.events.filter(i=>D.events[i]).map(i=>`<article>${esc(D.events[i].label)}<div class="row">${join(D.events[i].tags.map(topicBtn))}</div></article>`)));
+ }
+ case 'doc':return material(v);
+ case 'jump':return $('#'+v).scrollIntoView();
+ case 'edge':return evidence(v);
+ case 'next':case 'prev':{
+  pages[v]+=a==='next'?1:-1;const box=$(v==='0'?'#news':'#postList');box.innerHTML=list(+v);box.scrollIntoView();return;
+ }
+ case 'sub':sub=v;eventId=day='';break;
+ case 'fullView':return zoom();
+ case 'cluster':return selectCluster(v);
+ case 'month':return selectMonth(v===view.month&&!view.date?'':v);
+ case 'expandMonth':{
+  const ds=days.filter(d=>d.startsWith(view.month));return zoom(ds[0],ds.at(-1));
+ }
+ case 'showDate':return showDate(v);
+ case 'focusEvent':return focusEvent(v);
+ case 'sources':return eventSources(v,0,el.closest('.dateGroup')?.dataset.date);
+ case 'sourcePage':{const [id,p,d]=v.split('/');return eventSources(id,Number(p),d)}
+ case 'inspectDay':return showDate(v);
+ case 'inspectEvents':return discussion(v);
+ case 'allEvents':case 'eventGroup':{
+  const events=a==='eventGroup'?byDate[v]:[...chartEvents].sort((x,y)=>x.date.localeCompare(y.date));
+  return pop(v||'关键事件',join(events.map(ev=>btn('event',ev.id,eventInfo(ev),`eventChoice ${ev.id===eventId?'active':''}`))));
+ }
+ case 'event':modal.close();eventId=eventId===v?'':v;day='';break;
+ case 'day':day=day===v?'':v;eventId='';break;
+ case 'platform':platform=v;day=eventId='';hiddenSeries.clear();break;
+ case 'toggle':
+  if(hiddenSeries.has(v))hiddenSeries.delete(v);else hiddenSeries.add(v);
+  detail();return;
+ case 'filter':filter=filter===v?'':v;break;
+ default:return;
+ }
+ if(a!=='filter')filter='';
+ pages=[1,1];detail();
+ if(a==='filter')$('#posts').scrollIntoView({block:matchMedia('(max-width:720px)').matches?'start':'center'});
+});
+navigate();
+</script></html>

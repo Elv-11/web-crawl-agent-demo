@@ -44,24 +44,24 @@ def lane_of(label: str) -> str:
 
 
 def heat(store: CorpusStore, topic: str, start: str, end: str) -> dict[str, Any]:
-    """每天的 keep 量：各平台主帖 / 新闻 / 互动（回复+引用）。"""
+    """按 UTC 日统计 keep 量；时间戳可能携带发布者的时区偏移。"""
     days: dict[str, dict[str, int]] = defaultdict(lambda: Counter())
     for row in store.conn.execute(
-        'SELECT p.platform, substr(p.post_time, 1, 10) AS day FROM social_posts p JOIN quality_scores q '
+        'SELECT p.platform, date(p.post_time) AS day FROM social_posts p JOIN quality_scores q '
         "ON q.target_table = 'social_posts' AND q.target_id = p.id AND q.scorer_version = ? AND q.label = 'keep' "
         'WHERE p.topic = ? AND p.post_time IS NOT NULL', (SCORER_VERSION, topic),
     ):
         if row['day']:
             days[row['day']][row['platform']] += 1
     for row in store.conn.execute(
-        'SELECT n.source_type, substr(n.published_at, 1, 10) AS day FROM news_articles n JOIN quality_scores q '
+        'SELECT n.source_type, date(n.published_at) AS day FROM news_articles n JOIN quality_scores q '
         "ON q.target_table = 'news_articles' AND q.target_id = n.id AND q.scorer_version = ? AND q.label = 'keep' "
         'WHERE n.topic = ? AND n.published_at IS NOT NULL', (SCORER_VERSION, topic),
     ):
         if row['day']:
             days[row['day']]['news'] += 1
     for row in store.conn.execute(
-        'SELECT c.platform, substr(c.post_time, 1, 10) AS day FROM interactions c JOIN quality_scores q '
+        'SELECT c.platform, date(c.post_time) AS day FROM interactions c JOIN quality_scores q '
         "ON q.target_table = 'interactions' AND q.target_id = c.id AND q.scorer_version = ? AND q.label = 'keep' "
         "WHERE c.topic = ? AND c.interaction_type IN ('reply', 'quote') AND c.post_time IS NOT NULL",
         (SCORER_VERSION, topic),
@@ -90,10 +90,10 @@ def corpus_stats(store: CorpusStore, topic: str) -> dict[str, Any]:
     stats['news_full_text'] = store.conn.execute(
         "SELECT COUNT(*) FROM news_articles WHERE topic = ? AND content_scope = 'full_text'", (topic,)).fetchone()[0]
     stats['days_news'] = store.conn.execute(
-        'SELECT COUNT(DISTINCT substr(published_at, 1, 10)) FROM news_articles WHERE topic = ? '
+        'SELECT COUNT(DISTINCT date(published_at)) FROM news_articles WHERE topic = ? '
         'AND published_at IS NOT NULL', (topic,)).fetchone()[0]
     stats['days_posts'] = store.conn.execute(
-        'SELECT COUNT(DISTINCT substr(post_time, 1, 10)) FROM social_posts WHERE topic = ? '
+        'SELECT COUNT(DISTINCT date(post_time)) FROM social_posts WHERE topic = ? '
         'AND post_time IS NOT NULL', (topic,)).fetchone()[0]
     stats['media_sources'] = store.conn.execute(
         'SELECT COUNT(DISTINCT source_name) FROM news_articles WHERE topic = ?', (topic,)).fetchone()[0]
