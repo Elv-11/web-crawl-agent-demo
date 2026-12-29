@@ -210,6 +210,16 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.handler.call_count, 2)
         self.assertEqual([r[1] for r in self.audit()], ['failed', 'partial'])
 
+    async def test_weibo_skips_cards_without_time_or_text(self):
+        bad = ('<!--card-wrap--><div action-type="feed_list_item" mid="9">'
+               '<p node-type="feed_list_content">无时间</p></div>')
+        self.handler.side_effect = [
+            httpx.Response(200, text=bad + web_card(3, '08:20')), empty_web()]
+        result = await self.collect(sources=[], social_platform='weibo', start=START,
+                                    end='2026-10-01T01:00:00Z')
+        self.assertEqual(result['search_errors'], [])
+        self.assertEqual(result['social_inserted'], 1)
+
     async def test_weibo_window_resume(self):
         params = dict(sources=[], social_platform='weibo', start=START, end='2026-10-01T02:00:00Z')
         self.handler.side_effect = [
@@ -269,11 +279,13 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['data']['limitations'], ['BUDGET_EXHAUSTED'])
 
     async def test_weibo_invalid_html_and_login_are_not_empty(self):
-        self.handler.side_effect = [httpx.Response(200, text=SECRET),
-                                    httpx.Response(302, headers={'Location': 'https://passport.weibo.com/'})]
-        for code in ('UPSTREAM_ERROR', 'UNAUTHORIZED'):
-            result = await self.collect(sources=[], social_platform='weibo', start=START, end=END)
-            self.assertEqual(result['search_errors'], ['weibo:' + code])
+        self.handler.side_effect = [httpx.Response(200, text=SECRET)] * 3
+        invalid = await self.collect(sources=[], social_platform='weibo', start=START, end=END)
+        self.assertEqual(invalid['search_errors'], ['weibo:UPSTREAM_ERROR'])
+        self.handler.side_effect = [
+            httpx.Response(302, headers={'Location': 'https://passport.weibo.com/'})]
+        login = await self.collect(sources=[], social_platform='weibo', start=START, end=END)
+        self.assertEqual(login['search_errors'], ['weibo:UNAUTHORIZED'])
 
     async def test_weibo_out_of_window_and_login_failure_after_hit(self):
         self.settings['WEIBO_SEARCH_MODE'] = 'mobile'

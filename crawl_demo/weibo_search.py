@@ -57,9 +57,11 @@ def post(mid, text, author, dt, likes, replies, reposts):
 
 
 def cards(body: str, now: datetime):
-    parts = re.split(r'<!--card-wrap-->', body)[1:]
-    found = False
-    for card in parts:
+    # Pinned, ad, and media-only cards can lack the time or text node; skip
+    # those instead of failing the whole page, but still reject non-result pages.
+    if not any(mark in body for mark in ('<!--card-wrap-->', 'pl_feedlist_index', 'card-no-result')):
+        raise ValueError('unrecognized search page')
+    for card in re.split(r'<!--card-wrap-->', body)[1:]:
         def field(pattern):
             match = re.search(pattern, card, re.S)
             return match[1] if match else ''
@@ -67,17 +69,14 @@ def cards(body: str, now: datetime):
         mid = field(r'action-type="feed_list_item"[^>]*\bmid="(\d+)"')
         if not mid:
             continue
-        found = True
         dt = post_time(clean(field(r'<div class="from"[^>]*>(.*?)</div>')), now)
         text = clean(field(r'node-type="feed_list_content_full"[^>]*>(.*?)</p>')
                      or field(r'node-type="feed_list_content"[^>]*>(.*?)</p>'))
         if not dt or not text:
-            raise ValueError('invalid card')
+            continue
         yield dt, post(mid, re.sub(r'\s*展开\s*c?\s*$', '', text), field(r'nick-name="([^"]*)"'), dt,
                        field(r'woo-like-count">\s*(\d+)\s*<'), field(r'comment">\s*(\d+)\s*</a>'),
                        field(r'forward">\s*(\d+)\s*</a>'))
-    if not found and not any(s in body for s in ('card-no-result', '抱歉，未找到', '没有找到相关')):
-        raise ValueError('unrecognized search page')
 
 
 def ajax_rows(rows):
@@ -105,6 +104,7 @@ class Search:
         self.seen = set()
         self.sink = progress.get()
         self.requests = 0
+        self.failures = 0
         self.responded = False
 
     async def page(self, entry, query, lo, hi, number):
@@ -114,26 +114,37 @@ class Search:
             params.update(typeall=1, suball=1, timescope=f'custom:{lo:%Y-%m-%d-%H}:{hi:%Y-%m-%d-%H}')
         else:
             url = 'https://weibo.com/ajax/statuses/search'
-        if self.requests:
-            await asyncio.sleep(1)
-        self.requests += 1
-        response = await self.client.get(url, params=params, headers=self.headers, follow_redirects=False)
-        if response.status_code in (403, 418, 429):
-            raise StopSearch('RATE_LIMITED')
-        if (response.status_code == 401 or 'passport' in response.headers.get('location', '')
-                or 'Sina Visitor System' in response.text):
-            raise StopSearch('UNAUTHORIZED')
-        if response.status_code != 200:
-            raise StopSearch('UPSTREAM_ERROR')
-        if entry == 'web':
-            rows = cards(response.text, datetime.now(CST))
-        else:
-            data = response.json()
-            if str(data.get('ok')) == '-100':
-                raise StopSearch('UNAUTHORIZED')
-            if not isinstance(data.get('statuses'), list):
-                raise ValueError
-            rows = ajax_rows(data['statuses'])
+        for attempt in range(3):
+            if self.requests:
+                await asyncio.sleep(1)
+            self.requests += 1
+            try:
+                response = await self.client.get(url, params=params, headers=self.headers,
+                                                 follow_redirects=False)
+                if response.status_code in (403, 418, 429):
+                    raise StopSearch('RATE_LIMITED')
+                if (response.status_code == 401 or 'passport' in response.headers.get('location', '')
+                        or 'Sina Visitor System' in response.text):
+                    raise StopSearch('UNAUTHORIZED')
+                if response.status_code != 200:
+                    raise ValueError(f'status {response.status_code}')
+                if entry == 'web':
+                    rows = list(cards(response.text, datetime.now(CST)))
+                else:
+                    data = response.json()
+                    if str(data.get('ok')) == '-100':
+                        raise StopSearch('UNAUTHORIZED')
+                    if not isinstance(data.get('statuses'), list):
+                        raise ValueError('invalid azax payload')
+                    rows = list(ajax_rows(data['statuses']))
+            except StopSearch:
+                raise
+            except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(3 * (attempt + 1))
+                continue
+            break
         ids, hits = set(), []
         in_scope = False
         for dt, item in rows:
@@ -203,10 +214,19 @@ class Search:
             return
         self.coverage.append(dict(entry=entry, query=query, start=key[2], end=key[3],
                                   status=status, resumed=bool(prior)))
-        if status != 'completed':
-            self.issues.append(status)
-            if status != 'PAGE_LIMIT':
+        if status == 'completed':
+            self.failures = 0
+            return
+        self.issues.append(status)
+        if status in ('PAGE_FAILED', 'UPSTREAM_ERROR'):
+            # One odd page should not discard the remaining windows; give up
+            # only when failures keep repeating.
+            self.failures += 1
+            if self.failures >= 3:
                 raise StopSearch(status)
+            return
+        if status != 'PAGE_LIMIT':
+            raise StopSearch(status)
 
     async def run(self, queries, entries):
         lo = self.start.astimezone(CST).replace(minute=0, second=0, microsecond=0)
