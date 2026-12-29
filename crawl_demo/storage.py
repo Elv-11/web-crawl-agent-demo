@@ -104,6 +104,13 @@ CREATE INDEX IF NOT EXISTS idx_news_content_hash ON news_articles(content_hash);
 CREATE INDEX IF NOT EXISTS idx_news_source_type ON news_articles(source_type, article_id);
 CREATE INDEX IF NOT EXISTS idx_news_article_id ON news_articles(article_id);
 
+CREATE TABLE IF NOT EXISTS weibo_windows (
+    topic TEXT NOT NULL, round_no INTEGER NOT NULL, batch TEXT NOT NULL,
+    entry TEXT NOT NULL, query TEXT NOT NULL, window_start TEXT NOT NULL, window_end TEXT NOT NULL,
+    status TEXT NOT NULL, pages INTEGER NOT NULL, post_ids TEXT NOT NULL,
+    PRIMARY KEY(topic, round_no, batch, entry, query, window_start, window_end)
+);
+
 CREATE TABLE IF NOT EXISTS social_posts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     topic TEXT NOT NULL,
@@ -351,6 +358,7 @@ class CorpusStore:
         posts: list[dict[str, Any]],
         round_no: int = 1,
         matched_query: str = '',
+        *, commit: bool = True,
     ) -> tuple[int, int]:
         inserted = 0
         duplicates = 0
@@ -392,7 +400,8 @@ class CorpusStore:
                 inserted += 1
             else:
                 duplicates += 1
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
         return inserted, duplicates
 
     def set_post_texts(self, platform: str, updates: dict[str, dict[str, str]], *,

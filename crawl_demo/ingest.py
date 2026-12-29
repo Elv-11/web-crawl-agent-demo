@@ -22,6 +22,7 @@ from crawl_demo.benchmark_io import BudgetSpent
 from crawl_demo.news_search_mcp import DEFAULT_SOURCES, collect_topic_news
 from crawl_demo.social_mcp import collect_post_interactions, collect_social_posts
 from crawl_demo.storage import CorpusStore
+from crawl_demo.weibo_search import progress
 
 PRESETS: dict[str, dict[str, Any]] = {
     'jensen': {
@@ -72,6 +73,7 @@ PRESETS: dict[str, dict[str, Any]] = {
 
 _SOURCES = {'thepaper', 'google_news', 'guardian', 'bluesky', 'weibo', 'thepaper_comments'}
 _ERROR_CODES = {'UNAUTHORIZED', 'UPSTREAM_ERROR', 'INVALID_ARGUMENT', 'CLIENT_ERROR',
+                'RATE_LIMITED', 'BUDGET_EXHAUSTED',
                 'PAGE_FAILED', 'REPEATED_PAGE', 'PAGE_LIMIT', 'TRUNCATED', 'PARTIAL', 'FAILED'}
 
 
@@ -105,6 +107,33 @@ async def _collect(request: Awaitable[dict], sources: list[str], field: str) -> 
             if issue not in issues:
                 issues.append(issue)
     return data, status, issues
+
+
+class WindowWriter:
+    """Commit posts and their resume marker together, scoped to one search batch."""
+
+    def __init__(self, store, topic, round_no, batch):
+        self.store = store
+        self.scope = (topic, round_no, json.dumps(batch, ensure_ascii=False))
+        self.inserted = self.duplicates = 0
+
+    def load(self, key):
+        row = self.store.conn.execute(
+            'SELECT status, post_ids FROM weibo_windows WHERE topic=? AND round_no=? AND batch=? '
+            'AND entry=? AND query=? AND window_start=? AND window_end=?',
+            self.scope + key).fetchone()
+        if row and row[0] in ('completed', 'split', 'PAGE_LIMIT'):
+            return row[0], json.loads(row[1])
+        return None
+
+    def save(self, key, status, posts, pages):
+        topic, round_no, _ = self.scope
+        with self.store.conn as conn:
+            ins, dup = self.store.upsert_social_posts(topic, posts, round_no, commit=False)
+            conn.execute('INSERT OR REPLACE INTO weibo_windows VALUES (?,?,?,?,?,?,?,?,?,?)',
+                         self.scope + key + (status, pages, json.dumps([p['post_id'] for p in posts])))
+        self.inserted += ins
+        self.duplicates += dup
 
 
 async def ingest_topic(
@@ -218,7 +247,8 @@ async def ingest_topic(
     for offset in range(0, len(queries), 8):
         batch = queries[offset:offset + 8]
         t0 = time.monotonic()
-        data, status, issues = await _collect(collect_social_posts(
+        writer = WindowWriter(store, topic, round_no, [batch, start, end, max_social_posts])
+        request = collect_social_posts(
             task_id=f'{topic}-r{round_no}-soc{offset // 8 + 1}',
             platform=social_platform,
             queries=batch,
@@ -228,27 +258,41 @@ async def ingest_topic(
             # 互动按 §9.4 的挑帖规则单独采：python -m crawl_demo.interactions
             include_interactions=False,
             synthetic=False,
-        ), [social_platform], 'posts')
+        )
+        token = progress.set(writer if social_platform == 'weibo' else None)
+        try:
+            data, status, issues = await _collect(request, [social_platform], 'posts')
+        finally:
+            progress.reset(token)
         elapsed = int((time.monotonic() - t0) * 1000)
         posts = data['posts'] if status != 'failed' else []
-        ins, dup = 0, 0
-        if posts:
+        ins, dup = writer.inserted, writer.duplicates
+        coverage = data.get('coverage', [])
+        if posts and not coverage:
+            # Mobile Weibo and Bluesky return posts instead of committing windows.
             ins, dup = store.upsert_social_posts(topic, posts, round_no=round_no)
-            summary['social_inserted'] += ins
-            for post in posts:
-                inter = post.get('interactions')
-                if isinstance(inter, dict):
-                    ref = post.get('post_uri') or post.get('post_id') or ''
-                    c_ins, c_dup = store.upsert_interactions(topic, social_platform, ref, inter)
-                    summary['comments_inserted'] += c_ins
-                    summary['comments_duplicates'] += c_dup
+        summary['social_inserted'] += ins
+        for window in coverage:
+            counts = summary.setdefault('weibo_windows', {})
+            label = window['status']
+            counts[label] = counts.get(label, 0) + 1
+        for post in posts:
+            inter = post.get('interactions')
+            if isinstance(inter, dict):
+                ref = post.get('post_uri') or post.get('post_id') or ''
+                c_ins, c_dup = store.upsert_interactions(topic, social_platform, ref, inter)
+                summary['comments_inserted'] += c_ins
+                summary['comments_duplicates'] += c_dup
         store.log_run(
             topic=topic, round_no=round_no, tool='collect_social_posts',
             query=','.join(batch), source=social_platform if social_platform in _SOURCES else 'unknown',
-            window_start=start, window_end=end, status=status, error=report(issues),
-            fetched_count=len(posts), inserted_count=ins, duplicate_count=dup,
+            window_start=start, window_end=end, status=status,
+            error=report(issues, search=not (coverage and issues == ['weibo:PAGE_LIMIT'])),
+            fetched_count=ins + dup, inserted_count=ins, duplicate_count=dup,
             elapsed_ms=elapsed,
         )
+        if {'weibo:UNAUTHORIZED', 'weibo:RATE_LIMITED', 'weibo:BUDGET_EXHAUSTED'}.intersection(issues):
+            break
 
     return summary
 

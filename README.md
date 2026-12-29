@@ -68,6 +68,7 @@ crawl_demo/
 ├── ingest.py            批量增量采集入口（新闻 + 澎湃评论 + 社媒主帖）
 ├── news_search_mcp.py   新闻搜索 MCP（澎湃全文 / Google News 摘要 / Guardian 全文）
 ├── social_mcp.py        社交采集 MCP（Bluesky / 微博 / 澎湃评论）
+├── weibo_search.py      微博历史窗口切分、网页与 AJAX 检索
 ├── interactions.py      互动采集：挑帖 + 自适应翻页 + 停止判据 + 报告
 ├── expand.py            全自动多轮查询扩展（plan → collect → score → discover → merge → gate）
 ├── backfill.py          回补微博长文、Bluesky 引用/卡片文本
@@ -207,7 +208,8 @@ cp .env.social.example .env.social
 |---|---|
 | `BSKY_HANDLE` / `BSKY_APP_PASSWORD` | Bluesky 账号与 App Password（不是主密码） |
 | `BSKY_VERIFY_TLS` | 使用自签证书代理时设为 `0` |
-| `WEIBO_COOKIE` | 微博抓取 Cookie（未登录只能拿到部分内容） |
+| `WEIBO_COOKIE` | 微博检索所需的有效登录凭证，仅在本地配置 |
+| `WEIBO_SEARCH_MODE` | 可选，默认 `auto`；也可指定 `web`、`mobile`、`ajax` 或 `web+ajax` |
 
 如需通过 HTTPS 代理访问，在 shell 中设置 `HTTPS_PROXY`（例如 `export HTTPS_PROXY=https://<proxy-host>:<port>`）。
 `ingest.py` 不会自动读取 `.env.social`，运行前需要手动导出：
@@ -277,7 +279,23 @@ outputs/runs/<run>/
   --resume
 ```
 
-配置只允许公开的专题参数，凭证从环境文件读取。Pipeline 会同时加载 `.env` 和 `.env.social`；公开文档中的代理地址统一使用 `<proxy-host>:<port>` 占位符。搜索源失败会保留为失败状态并中断当前轮，不会被当作“没有新增”而提前收敛。微博最多翻 200 页/搜索词，Bluesky 按天翻页、每页 100 条，普通搜索上限为 100,000 条社媒帖；这些是采集保护上限，不是 Benchmark 的请求预算。
+配置只允许公开的专题参数，凭证从环境文件读取。Pipeline 会同时加载 `.env` 和 `.env.social`；公开文档中的代理地址统一使用 `<proxy-host>:<port>` 占位符。搜索源失败会保留为失败状态并中断当前轮，不会被当作“没有新增”而提前收敛。Bluesky 按天翻页、每页 100 条。普通搜索每批最多 100,000 条社媒帖，实际受 `max_social_posts` 约束；这些是采集保护上限，不是 Benchmark 的请求预算。
+
+### 微博检索与恢复
+
+使用原有 `weibo` 数据源即可。`auto` 对指定时间范围的任务使用 `s.weibo.com`，未传起止时间时使用移动端 `m.weibo.cn`（最多 200 页/词）。`ajax` 使用 `weibo.com` 的搜索结果，最多 40 页/词，在本地过滤时间；`web+ajax` 先网页后 AJAX，共享帖子上限并按微博 ID 去重。Benchmark 各组应保持相同配置，探测页、分页和补充检索都消耗 `weibo.search` 请求预算。
+
+网页检索按北京时间整点取外包窗口，按 UTC `[start,end)` 保留帖子。多小时窗口先探测第 50 页，仍有窗口内结果时递归二分。若单小时仍触顶，或 AJAX 到达页数上限，则 `crawl_runs` 标记 `partial`，记录 `PAGE_LIMIT` 警告并允许后续分析。正常结束仅表示本次检索未观察到截断，不代表平台全量。
+
+网页和 AJAX 采集按窗口将帖子和断点一起写入 SQLite。认证失败或限流时暂停微博检索，待凭证恢复或限制解除后使用原 Pipeline 的 `--resume`。已完成窗口和切分决策会复用，中断窗口重新检索，已有帖子不会重复入库。单独使用 `ingest` 时保持同一数据库、专题、轮次、查询批次、固定时间范围及帖子上限；要重新检索请使用新轮次。
+
+查看各入口的窗口状态（不计已拆分的父窗口）：
+
+```sql
+SELECT topic, round_no, entry, status, COUNT(*) AS windows
+FROM weibo_windows WHERE status <> 'split'
+GROUP BY topic, round_no, entry, status;
+```
 
 ### 议题时间线与后处理
 

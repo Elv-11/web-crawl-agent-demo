@@ -23,6 +23,7 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
 from crawl_demo.benchmark_io import BudgetSpent
+from crawl_demo.weibo_search import Search
 from crawl_demo.news_search_mcp import _collection_client
 
 PLATFORM = Literal['bluesky', 'weibo', 'x']
@@ -674,7 +675,27 @@ def _parse_weibo_time(raw: str | None) -> str | None:
         return raw
 
 
-async def _weibo_search(
+async def _weibo_search(queries, start, end, max_posts, *, historical=True):
+    mode = os.getenv('WEIBO_SEARCH_MODE', 'auto').strip().lower()
+    if mode == 'auto':
+        mode = 'web' if historical else 'mobile'
+    if mode == 'mobile':
+        return await _weibo_mobile(queries, start, end, max_posts)
+    if mode not in ('web', 'ajax', 'web+ajax'):
+        return _error('INVALID_ARGUMENT', 'Invalid WEIBO_SEARCH_MODE')
+    cookie = os.getenv('WEIBO_COOKIE', '').strip()
+    if not cookie:
+        return _error('UNAUTHORIZED', 'Set WEIBO_COOKIE for Weibo search')
+    async with _client(use_proxy=False) as client:
+        search = Search(client, {'User-Agent': DEFAULT_UA, 'Cookie': cookie}, start, end, max_posts)
+        await search.run(queries, mode.split('+'))
+    result = _post_result(search.posts, search.issues, search.responded)
+    if result['ok']:
+        result['data']['coverage'] = search.coverage
+    return result
+
+
+async def _weibo_mobile(
     queries: list[str],
     start: datetime,
     end: datetime,
@@ -773,6 +794,8 @@ async def _weibo_search(
                 params.update(session)
                 try:
                     resp = await client.get('https://m.weibo.cn/api/container/getIndex', params=params, headers=headers)
+                    if resp.status_code in (418, 429):
+                        return _post_result(posts, issues + ['RATE_LIMITED'], responded)
                     if (resp.status_code in (401, 403) or 'Sina Visitor System' in resp.text
                             or (300 <= resp.status_code < 400 and 'passport' in resp.headers.get('location', ''))):
                         raise PermissionError
@@ -781,7 +804,7 @@ async def _weibo_search(
                     info, page_ids, newest, repeated = _parse_page(resp)
                     responded = True
                 except BudgetSpent:
-                    break
+                    return _post_result(posts, issues + ['BUDGET_EXHAUSTED'], responded)
                 except PermissionError:
                     issues.append('UNAUTHORIZED')
                     return _post_result(posts, issues, responded)
@@ -983,11 +1006,13 @@ async def collect_social_posts(
         })
 
     if platform == 'weibo':
-        wb = await _weibo_search(clean_queries, window_start, window_end, max_posts)
+        wb = await _weibo_search(clean_queries, window_start, window_end, max_posts,
+                                 historical=bool(start or end))
         if not wb.get('ok'):
             return wb
         collected = wb['data']['posts']
-        if include_interactions:
+        blocked = {'UNAUTHORIZED', 'RATE_LIMITED', 'BUDGET_EXHAUSTED'}
+        if include_interactions and not blocked.intersection(wb['data']['limitations']):
             top_posts = sorted(collected, key=lambda p: (p.get('reply_count', 0) + p.get('repost_count', 0)), reverse=True)[:10]
             for post in top_posts:
                 try:

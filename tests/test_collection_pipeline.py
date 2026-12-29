@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import unittest
+from tempfile import TemporaryDirectory
 from contextlib import ExitStack, redirect_stderr
 from io import StringIO
 from pathlib import Path
@@ -19,6 +20,17 @@ END = '2026-10-02T00:00:00Z'
 SECRET = 'https://private.invalid/search?api-key=fixture-secret'
 ARTICLE = {'article_url': 'https://example.invalid/a', 'source_type': 'thepaper',
            'article_id': '17', 'content_scope': 'snippet', 'content': 'summary'}
+
+
+def web_card(mid, clock):
+    return (f'<!--card-wrap--><div action-type="feed_list_item" mid="{mid}">'
+            f'<div class="from">2026年10月01日 {clock}</div>'
+            '<p node-type="feed_list_content">short</p>'
+            '<p node-type="feed_list_content_full" nick-name="作者">完整 &amp; 正文</p></div>')
+
+
+def empty_web():
+    return httpx.Response(200, text='<div class="card-no-result"></div>')
 
 
 class CollectionTests(unittest.IsolatedAsyncioTestCase):
@@ -198,7 +210,73 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.handler.call_count, 2)
         self.assertEqual([r[1] for r in self.audit()], ['failed', 'partial'])
 
+    async def test_weibo_window_resume(self):
+        params = dict(sources=[], social_platform='weibo', start=START, end='2026-10-01T02:00:00Z')
+        self.handler.side_effect = [
+            httpx.Response(200, text=web_card(2, '09:10')),
+            httpx.Response(200, text=web_card(1, '08:10')), empty_web(),
+            httpx.Response(418)]
+        first = await self.collect(**params)
+        self.assertEqual(first['search_errors'], ['weibo:RATE_LIMITED'])
+        self.assertEqual(first['social_inserted'], 1)
+        self.assertEqual(self.handler.call_args_list[0].args[0].url.params['page'], '50')
+        self.handler.reset_mock()
+        self.handler.side_effect = [httpx.Response(200, text=web_card(2, '09:10')), empty_web()]
+        second = await self.collect(**params)
+        self.assertEqual(second['social_inserted'], 1)
+        self.assertEqual(second['weibo_windows'], {'completed': 2})
+        self.assertEqual(self.handler.call_count, 2)
+        self.assertEqual(self.handler.call_args.args[0].url.params['timescope'],
+                         'custom:2026-10-01-09:2026-10-01-10')
+        self.assertEqual(self.store.conn.execute('SELECT count(*) FROM social_posts').fetchone()[0], 2)
+        self.assertEqual((await self.collect(**params))['social_inserted'], 0)
+        self.assertEqual(self.handler.call_count, 2)
+
+    async def test_weibo_capped_hour_is_audited_without_permanent_retry(self):
+        self.handler.side_effect = [httpx.Response(200, text=web_card(i, '08:15')) for i in (1, 2)]
+        with patch('crawl_demo.weibo_search.WEB_LIMIT', 2):
+            result = await self.collect(sources=[], social_platform='weibo', start=START,
+                                        end='2026-10-01T01:00:00Z')
+        self.assertEqual(result['search_errors'], [])
+        self.assertEqual(self.audit(), [('weibo', 'partial', 'weibo:PAGE_LIMIT')])
+        self.assertEqual(result['weibo_windows'], {'PAGE_LIMIT': 1})
+
+    async def test_weibo_combined_half_open_dedup(self):
+        self.settings['WEIBO_SEARCH_MODE'] = 'web+ajax'
+        rows = [{'mid': mid, 'created_at': 'Thu Oct 01 08:15:00 +0800 2026',
+                 'text_raw': 'ajax'} for mid in ('1', '3')]
+        self.handler.side_effect = [
+            httpx.Response(200, text=web_card(9, '08:45')),
+            httpx.Response(200, text=web_card(1, '08:15') + web_card(2, '08:30')), empty_web(),
+            httpx.Response(200, json={'statuses': rows}), httpx.Response(200, json={'statuses': []})]
+        result = await social.collect_social_posts('task', 'weibo', ['q'],
+                                                   '2026-10-01T00:15:00Z', '2026-10-01T00:30:00Z')
+        posts = result['data']['posts']
+        self.assertEqual([p['post_id'] for p in posts], ['1', '3'])
+        self.assertEqual(posts[0]['text'], '完整 & 正文')
+        self.assertEqual(posts[0]['post_time'], '2026-10-01T00:15:00Z')
+
+    async def test_weibo_probe_and_page_share_budget(self):
+        self.handler.side_effect = [empty_web(), httpx.Response(200, text=web_card(1, '08:01'))]
+        caps = {'weibo.search': 2}
+        with TemporaryDirectory() as tmp:
+            ledger = benchmark_io.Ledger(Path(tmp), 'A', caps)
+            with ledger.scope('weibo', 'q', 1, caps):
+                result = await social.collect_social_posts('task', 'weibo', ['q'], START, END)
+            self.assertEqual(ledger.used['weibo.search'], 2)
+            self.assertIn(('weibo', 'weibo:1'), ledger.observed)
+        self.assertEqual(result['data']['count'], 1)
+        self.assertEqual(result['data']['limitations'], ['BUDGET_EXHAUSTED'])
+
+    async def test_weibo_invalid_html_and_login_are_not_empty(self):
+        self.handler.side_effect = [httpx.Response(200, text=SECRET),
+                                    httpx.Response(302, headers={'Location': 'https://passport.weibo.com/'})]
+        for code in ('UPSTREAM_ERROR', 'UNAUTHORIZED'):
+            result = await self.collect(sources=[], social_platform='weibo', start=START, end=END)
+            self.assertEqual(result['search_errors'], ['weibo:' + code])
+
     async def test_weibo_out_of_window_and_login_failure_after_hit(self):
+        self.settings['WEIBO_SEARCH_MODE'] = 'mobile'
         def page(mid, when):
             card = {'mblog': {'id': mid, 'created_at': when}}
             return httpx.Response(200, json={'ok': 1, 'data': {'cards': [card]}})

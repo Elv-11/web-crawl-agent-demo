@@ -272,11 +272,12 @@ class Expander:
         # sources' quotas again or count a partial batch as a finished round.
         finished = self.state.setdefault('collected', [])
         failed = []
+        paused = set()
         routes = self.routes()
         for (lang, lo, hi), queries in sorted(groups.items()):
             for source in routes[lang]:
                 batch = [source, lo, hi, queries]
-                if batch in finished:
+                if batch in finished or source in paused:
                     continue
                 t0 = time.monotonic()
                 social = source in SOCIAL
@@ -292,9 +293,15 @@ class Expander:
                           'elapsed_s': round(time.monotonic() - t0), 'summary': summary})
                 if summary['search_errors']:
                     failed.append(source)
+                    if {'weibo:RATE_LIMITED', 'weibo:UNAUTHORIZED', 'weibo:BUDGET_EXHAUSTED'}.intersection(
+                            summary['search_errors']):
+                        paused.add(source)
                 else:
                     finished.append(batch)
-                    if summary['errors']:
+                    if summary.get('weibo_windows', {}).get('PAGE_LIMIT'):
+                        self.state.setdefault('warnings', []).append(
+                            f'round {r} weibo: {summary["weibo_windows"]["PAGE_LIMIT"]} capped windows')
+                    elif summary['errors']:
                         self.state.setdefault('warnings', []).append(
                             f'round {r} {source}: {len(summary["errors"])} secondary errors')
                 self.save()
