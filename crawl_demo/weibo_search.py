@@ -236,6 +236,15 @@ class Search:
         try:
             for entry in entries:
                 for query in dict.fromkeys(queries):
-                    await self.window(entry, query, lo, hi)
+                    for attempt in range(3):
+                        try:
+                            await self.window(entry, query, lo, hi)
+                            break
+                        except StopSearch as exc:
+                            # Cool down on throttling instead of dropping the
+                            # rest of the batch; resume markers stay valid.
+                            if str(exc) != 'RATE_LIMITED' or attempt == 2:
+                                raise
+                            await asyncio.sleep(300)
         except StopSearch:
             return

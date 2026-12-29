@@ -225,7 +225,7 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
         self.handler.side_effect = [
             httpx.Response(200, text=web_card(2, '09:10')),
             httpx.Response(200, text=web_card(1, '08:10')), empty_web(),
-            httpx.Response(418)]
+            httpx.Response(418), httpx.Response(418), httpx.Response(418)]
         first = await self.collect(**params)
         self.assertEqual(first['search_errors'], ['weibo:RATE_LIMITED'])
         self.assertEqual(first['social_inserted'], 1)
