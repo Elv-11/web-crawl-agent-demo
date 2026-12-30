@@ -105,6 +105,7 @@ class Search:
         self.sink = progress.get()
         self.requests = 0
         self.failures = 0
+        self.added = 0
         self.responded = False
 
     async def page(self, entry, query, lo, hi, number):
@@ -193,7 +194,10 @@ class Search:
                             if item['post_id'] not in self.seen:
                                 self.seen.add(item['post_id'])
                                 batch.append(item)
-                                if len(self.seen) >= self.limit:
+                                self.added += 1
+                                # Count only posts from this call: resuming a
+                                # capped window must not truncate immediately.
+                                if self.added >= self.limit:
                                     raise StopSearch('TRUNCATED')
                     else:
                         status = 'PAGE_LIMIT'
